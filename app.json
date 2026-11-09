@@ -45,6 +45,9 @@
       "eas": {
         "projectId": "df470ee9-1491-4bfe-9a59-15aca5b7695c"
       }
+    },
+    "ios": {
+      "bundleIdentifier": "id.ac.unpad.langkahhijau"
     }
   }
 }

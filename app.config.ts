@@ -7,7 +7,22 @@ const isProduction =
 type Plugin = NonNullable<ExpoConfig['plugins']>[number];
 
 export default ({ config }: ConfigContext): ExpoConfig => {
-  const plugins: Plugin[] = [...(config.plugins ?? []), 'expo-secure-store'];
+  const plugins: Plugin[] = [
+    ...(config.plugins ?? []),
+    'expo-secure-store',
+    [
+      'expo-location',
+      {
+        locationWhenInUsePermission:
+          'Langkah Hijau membutuhkan akses lokasi untuk mencatat jarak perjalananmu.',
+        locationAlwaysAndWhenInUsePermission:
+          'Langkah Hijau membutuhkan akses lokasi sepanjang waktu agar perjalanan tetap tercatat saat aplikasi di latar belakang.',
+        isAndroidBackgroundLocationEnabled: true,
+        isAndroidForegroundServiceEnabled: true,
+        isIosBackgroundLocationEnabled: true,
+      },
+    ],
+  ];
 
   if (!isProduction) {
     plugins.push(['expo-build-properties', { android: { usesCleartextTraffic: true } }]);

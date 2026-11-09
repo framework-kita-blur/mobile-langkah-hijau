@@ -12,14 +12,32 @@ export default function RegisterScreen() {
   const router = useRouter();
   const { signUp } = useAuth();
   const [fullName, setFullName] = useState('');
+  const [npm, setNpm] = useState('');
+  const [faculty, setFaculty] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [loading, setLoading] = useState(false);
 
   const onSubmit = async () => {
-    if (!fullName.trim() || !email.trim() || !password) {
+    if (!fullName.trim() || !email.trim() || !password || !npm.trim() || !faculty.trim()) {
       Alert.alert('Data belum lengkap', 'Lengkapi semua isian terlebih dahulu.');
+      return;
+    }
+    if (fullName.trim().length < 3) {
+      Alert.alert('Nama terlalu pendek', 'Nama minimal 3 karakter.');
+      return;
+    }
+    if (!/^\d{12}$/.test(npm.trim())) {
+      Alert.alert('NPM tidak valid', 'NPM harus terdiri dari tepat 12 digit angka.');
+      return;
+    }
+    if (faculty.trim().length < 2) {
+      Alert.alert('Fakultas terlalu pendek', 'Nama fakultas minimal 2 karakter.');
+      return;
+    }
+    if (password.length < 8) {
+      Alert.alert('Kata sandi terlalu pendek', 'Kata sandi minimal 8 karakter.');
       return;
     }
     if (password !== confirmPassword) {
@@ -29,7 +47,7 @@ export default function RegisterScreen() {
 
     setLoading(true);
     try {
-      await signUp(fullName.trim(), email.trim(), password);
+      await signUp(fullName.trim(), email.trim(), password, npm.trim(), faculty.trim());
     } catch (error) {
       Alert.alert(
         'Gagal mendaftar',
@@ -48,6 +66,21 @@ export default function RegisterScreen() {
           placeholder="Masukkan Nama Lengkap"
           value={fullName}
           onChangeText={setFullName}
+          autoCapitalize="words"
+        />
+        <TextField
+          label="NPM"
+          placeholder="Masukkan NPM"
+          value={npm}
+          onChangeText={setNpm}
+          keyboardType="number-pad"
+          maxLength={12}
+        />
+        <TextField
+          label="Fakultas"
+          placeholder="Masukkan Fakultas"
+          value={faculty}
+          onChangeText={setFaculty}
           autoCapitalize="words"
         />
         <TextField

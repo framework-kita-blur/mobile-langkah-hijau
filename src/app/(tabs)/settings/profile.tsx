@@ -14,10 +14,6 @@ import { changePassword } from '@/services/auth-service';
 
 export default function ProfileScreen() {
   const { user } = useAuth();
-  // PLACEHOLDER: perubahan profil belum disimpan. TODO: sambungkan ke backend.
-  const [name, setName] = useState(user?.name ?? '');
-  const [email, setEmail] = useState(user?.email ?? '');
-  const [editing, setEditing] = useState(false);
   const [oldPassword, setOldPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [saving, setSaving] = useState(false);
@@ -27,6 +23,18 @@ export default function ProfileScreen() {
       Alert.alert('Data belum lengkap', 'Isi kata sandi lama dan kata sandi baru.');
       return;
     }
+    if (newPassword.length < 8) {
+      Alert.alert('Kata sandi terlalu pendek', 'Kata sandi baru minimal 8 karakter.');
+      return;
+    }
+    if (newPassword === oldPassword) {
+      Alert.alert(
+        'Kata sandi tidak berubah',
+        'Kata sandi baru harus berbeda dari kata sandi lama.',
+      );
+      return;
+    }
+
     setSaving(true);
     try {
       await changePassword(oldPassword, newPassword);
@@ -51,26 +59,12 @@ export default function ProfileScreen() {
           <Ionicons name="person-outline" size={36} color={brand.gray} />
         </View>
 
+        {/* TODO: backend belum menyediakan endpoint ubah profil. */}
         <Card style={styles.card}>
-          <TextField height={40} value={name} onChangeText={setName} editable={editing} autoCapitalize="words" />
-          <TextField
-            height={40}
-            value={email}
-            onChangeText={setEmail}
-            editable={editing}
-            keyboardType="email-address"
-          />
+          <TextField height={40} value={user?.name || '-'} editable={false} />
+          <TextField height={40} value={user?.email || '-'} editable={false} />
           <TextField height={40} value={user?.npm || '-'} editable={false} />
           <TextField height={40} value={user?.faculty || '-'} editable={false} />
-          <View style={styles.editRow}>
-            <Button
-              label={editing ? 'Selesai' : 'Ubah'}
-              variant="soft"
-              height={40}
-              onPress={() => setEditing((value) => !value)}
-              style={styles.editButton}
-            />
-          </View>
         </Card>
 
         <Card style={styles.card}>
@@ -111,6 +105,4 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   card: { padding: 16, gap: 12 },
-  editRow: { alignItems: 'flex-end' },
-  editButton: { paddingHorizontal: 24 },
 });

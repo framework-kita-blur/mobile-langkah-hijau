@@ -9,13 +9,23 @@ import { Stack } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import { useEffect } from 'react';
+import { AppState } from 'react-native';
 
 import { brand } from '@/constants/brand';
+import { expireStaleSession } from '@/features/tracking/background-task';
 import { AuthProvider, useAuth } from '@/providers/auth-provider';
 
 SplashScreen.preventAutoHideAsync();
 
 export default function RootLayout() {
+  useEffect(() => {
+    void expireStaleSession();
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void expireStaleSession();
+    });
+    return () => subscription.remove();
+  }, []);
+
   const [fontsLoaded, fontError] = useFonts({
     Poppins_400Regular,
     Poppins_500Medium,

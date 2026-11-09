@@ -95,18 +95,36 @@ export async function apiRequest<T>(
     clearTimeout(timeout);
   }
 
+  let payload: unknown;
+  let hasPayload = false;
+  if (text) {
+    try {
+      payload = JSON.parse(text);
+      hasPayload = true;
+    } catch {
+      // Biarkan ditangani di bawah.
+    }
+  }
+
   if (!response.ok) {
     if (auth && (response.status === 401 || response.status === 403)) {
       unauthorizedHandler?.();
     }
-    throw new ApiError(failureMessage(response.status, auth), response.status);
+
+    const serverMessage =
+      response.status === 400 &&
+      payload !== null &&
+      typeof payload === 'object' &&
+      typeof (payload as { message?: unknown }).message === 'string'
+        ? (payload as { message: string }).message.trim()
+        : '';
+
+    throw new ApiError(serverMessage || failureMessage(response.status, auth), response.status);
   }
 
   if (!text) return undefined as T;
-
-  try {
-    return JSON.parse(text) as T;
-  } catch {
+  if (!hasPayload) {
     throw new ApiError('Respons server tidak dapat dibaca. Coba lagi nanti.', response.status);
   }
+  return payload as T;
 }

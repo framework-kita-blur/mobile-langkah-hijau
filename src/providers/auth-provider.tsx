@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 
+import { stopTracking } from '@/features/tracking/background-task';
 import { setUnauthorizedHandler } from '@/lib/api';
 import { getStoredUser, getToken } from '@/lib/token-storage';
 import * as authService from '@/services/auth-service';
@@ -20,7 +21,7 @@ type AuthContextValue = {
   /** True selama sesi tersimpan dipulihkan saat aplikasi dibuka. */
   isLoading: boolean;
   signIn: (email: string, password: string) => Promise<void>;
-  signUp: (fullName: string, email: string, password: string) => Promise<void>;
+  signUp: (fullName: string, email: string, password: string, npm: string, faculty: string) => Promise<void>;
   signOut: () => Promise<void>;
 };
 
@@ -34,11 +35,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(await authService.signIn(email, password));
   }, []);
 
-  const signUp = useCallback(async (fullName: string, email: string, password: string) => {
-    setUser(await authService.signUp(fullName, email, password));
-  }, []);
+  const signUp = useCallback(
+    async (fullName: string, email: string, password: string, npm: string, faculty: string) => {
+      setUser(await authService.signUp(fullName, email, password, npm, faculty));
+    },
+    [],
+  );
 
   const signOut = useCallback(async () => {
+    try {
+      await stopTracking();
+    } catch {
+      // Jangan biarkan penghentian tracking menggagalkan logout.
+    }
+
     try {
       await authService.signOut();
     } catch {

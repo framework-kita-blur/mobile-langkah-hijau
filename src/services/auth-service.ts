@@ -2,7 +2,7 @@ import { ApiError, apiRequest } from '@/lib/api';
 import { clearToken, setStoredUser, setToken } from '@/lib/token-storage';
 import type { User } from '@/types/user';
 
-type LoginResponse = {
+type AuthResponse = {
   token: string;
   user: {
     user_id: string;
@@ -13,12 +13,7 @@ type LoginResponse = {
   };
 };
 
-export async function signIn(email: string, password: string): Promise<User> {
-  const data = await apiRequest<LoginResponse>('/api/auth/login', {
-    method: 'POST',
-    body: { email, password },
-  });
-
+async function persistAuth(data: AuthResponse): Promise<User> {
   if (!data?.token || !data.user) {
     throw new ApiError('Respons server tidak dikenali. Coba lagi nanti.');
   }
@@ -40,16 +35,36 @@ export async function signIn(email: string, password: string): Promise<User> {
   return user;
 }
 
-export async function signUp(_fullName: string, _email: string, _password: string): Promise<User> {
-  // TODO: sambungkan ke POST /api/auth/register setelah endpoint tersedia di backend.
-  throw new ApiError('Pendaftaran belum tersedia. Hubungi tim backend.');
+export async function signIn(email: string, password: string): Promise<User> {
+  const data = await apiRequest<AuthResponse>('/api/auth/login', {
+    method: 'POST',
+    body: { email, password },
+  });
+  return persistAuth(data);
+}
+
+export async function signUp(
+  fullName: string,
+  email: string,
+  password: string,
+  npm: string,
+  faculty: string,
+): Promise<User> {
+  const data = await apiRequest<AuthResponse>('/api/auth/register', {
+    method: 'POST',
+    body: { name: fullName, email, password, npm, faculty },
+  });
+  return persistAuth(data);
 }
 
 export async function signOut(): Promise<void> {
   await clearToken();
 }
 
-export async function changePassword(_oldPassword: string, _newPassword: string): Promise<void> {
-  // TODO: sambungkan ke endpoint ganti kata sandi setelah tersedia di backend.
-  throw new ApiError('Ganti kata sandi belum tersedia.');
+export async function changePassword(oldPassword: string, newPassword: string): Promise<void> {
+  await apiRequest<{ success: boolean; message: string }>('/api/auth/password', {
+    method: 'PUT',
+    auth: true,
+    body: { old_password: oldPassword, new_password: newPassword },
+  });
 }

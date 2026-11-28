@@ -81,10 +81,14 @@ async function withTx(
     await db.withTransactionAsync(() => task(db));
     return;
   }
-  await db.withExclusiveTransactionAsync((txn) => task(txn));
+  await db.withExclusiveTransactionAsync(async (txn) => {
+    await txn.execAsync('PRAGMA busy_timeout = 5000;');
+    await task(txn);
+  });
 }
 
 async function migrate(db: SQLite.SQLiteDatabase): Promise<void> {
+  await db.execAsync('PRAGMA busy_timeout = 5000;');
   await db.execAsync('PRAGMA journal_mode = WAL;');
   const row = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
   const currentVersion = row?.user_version ?? 0;
@@ -156,10 +160,15 @@ PRAGMA user_version = 2;
 /** Database dibuka sekali dan migrasi dijalankan tepat satu kali. */
 export function getDb(): Promise<SQLite.SQLiteDatabase> {
   if (!databasePromise) {
-    databasePromise = SQLite.openDatabaseAsync(DB_NAME).then(async (db) => {
-      await migrate(db);
-      return db;
-    });
+    databasePromise = SQLite.openDatabaseAsync(DB_NAME)
+      .then(async (db) => {
+        await migrate(db);
+        return db;
+      })
+      .catch((error) => {
+        databasePromise = null;
+        throw error;
+      });
   }
   return databasePromise;
 }
@@ -190,7 +199,7 @@ export async function saveTrip(trip: FinishedTrip): Promise<string> {
   const createdAt = new Date().toISOString();
 
   await db.runAsync(
-    `INSERT INTO trips (
+    `INSERT OR IGNORE INTO trips (
       activity_id, user_id, vehicle_id, start_time, end_time,
       mileage_km, produced_emission_kg, start_lat, start_long, end_lat, end_long,
       emission_category, geofence_label, sync_status, created_at
@@ -346,7 +355,7 @@ export async function saveVehiclesCache(userId: string, vehicles: Vehicle[]): Pr
     await tx.runAsync('DELETE FROM vehicles WHERE user_id = ?', userId);
     for (const vehicle of vehicles) {
       await tx.runAsync(
-        `INSERT INTO vehicles (
+        `INSERT OR REPLACE INTO vehicles (
           vehicle_id, user_id, name, vehicle_type, engine_capacity,
           fuel_type, emission_multiplier, is_active, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -422,7 +431,7 @@ export async function saveGeofencesCache(geofences: CachedGeofence[]): Promise<v
     await tx.runAsync('DELETE FROM geofences');
     for (const geofence of geofences) {
       await tx.runAsync(
-        `INSERT INTO geofences (location_id, area_name, polygon_json, updated_at)
+        `INSERT OR REPLACE INTO geofences (location_id, area_name, polygon_json, updated_at)
          VALUES (?, ?, ?, ?)`,
         [
           geofence.locationId,

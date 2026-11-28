@@ -1,10 +1,15 @@
 import * as Crypto from 'expo-crypto';
 import * as SQLite from 'expo-sqlite';
+import { Platform } from 'react-native';
 
+import type { FuelType, Vehicle, VehicleType } from '@/types/vehicle';
+
+import type { CachedGeofence } from './campus-geofence';
+import type { GeoPoint } from './geo';
 import type { FinishedTrip, SessionState } from './session-engine';
 
 const DB_NAME = 'langkahhijau.db';
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 
 export type StoredTrip = {
   activityId: string;
@@ -26,8 +31,27 @@ export type StoredTrip = {
 export type TrackingConfig = {
   userId: string;
   vehicleId: string;
-  vehicleType: 'motorcycle' | 'car';
+  vehicleType: 'Motorcycle' | 'Car' | 'motorcycle' | 'car';
   emissionFactor: number;
+};
+
+type VehicleRow = {
+  vehicle_id: string;
+  user_id: string;
+  name: string;
+  vehicle_type: string;
+  engine_capacity: number;
+  fuel_type: string;
+  emission_multiplier: number;
+  is_active: number;
+  updated_at: string;
+};
+
+type GeofenceRow = {
+  location_id: string;
+  area_name: string;
+  polygon_json: string;
+  updated_at: string;
 };
 
 type TripRow = {
@@ -49,12 +73,26 @@ type TripRow = {
 
 let databasePromise: Promise<SQLite.SQLiteDatabase> | null = null;
 
-async function migrate(db: SQLite.SQLiteDatabase): Promise<void> {
-  const row = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
-  if ((row?.user_version ?? 0) >= SCHEMA_VERSION) return;
+async function withTx(
+  db: SQLite.SQLiteDatabase,
+  task: (tx: SQLite.SQLiteDatabase) => Promise<void>,
+): Promise<void> {
+  if (Platform.OS === 'web') {
+    await db.withTransactionAsync(() => task(db));
+    return;
+  }
+  await db.withExclusiveTransactionAsync((txn) => task(txn));
+}
 
-  await db.execAsync(`
-PRAGMA journal_mode = WAL;
+async function migrate(db: SQLite.SQLiteDatabase): Promise<void> {
+  await db.execAsync('PRAGMA journal_mode = WAL;');
+  const row = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version');
+  const currentVersion = row?.user_version ?? 0;
+  if (currentVersion >= SCHEMA_VERSION) return;
+
+  if (currentVersion < 1) {
+    await withTx(db, async (tx) => {
+      await tx.execAsync(`
 CREATE TABLE IF NOT EXISTS trips (
   activity_id TEXT PRIMARY KEY NOT NULL,
   user_id TEXT NOT NULL,
@@ -83,8 +121,36 @@ CREATE TABLE IF NOT EXISTS tracking_meta (
   key TEXT PRIMARY KEY NOT NULL,
   value TEXT NOT NULL
 );
-PRAGMA user_version = ${SCHEMA_VERSION};
+PRAGMA user_version = 1;
 `);
+    });
+  }
+
+  if (currentVersion < 2) {
+    await withTx(db, async (tx) => {
+      await tx.execAsync(`
+CREATE TABLE IF NOT EXISTS vehicles (
+  vehicle_id TEXT PRIMARY KEY NOT NULL,
+  user_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  vehicle_type TEXT NOT NULL,
+  engine_capacity INTEGER NOT NULL,
+  fuel_type TEXT NOT NULL,
+  emission_multiplier REAL NOT NULL,
+  is_active INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_vehicles_user ON vehicles (user_id);
+CREATE TABLE IF NOT EXISTS geofences (
+  location_id TEXT PRIMARY KEY NOT NULL,
+  area_name TEXT NOT NULL,
+  polygon_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+PRAGMA user_version = 2;
+`);
+    });
+  }
 }
 
 /** Database dibuka sekali dan migrasi dijalankan tepat satu kali. */
@@ -237,4 +303,161 @@ export async function loadTrackingConfig(): Promise<TrackingConfig | null> {
 export async function clearTrackingConfig(): Promise<void> {
   const db = await getDb();
   await db.runAsync("DELETE FROM tracking_meta WHERE key = 'tracking'");
+}
+
+function parseVehicleType(value: string): VehicleType {
+  if (value === 'Car' || value === 'car') return 'Car';
+  return 'Motorcycle';
+}
+
+function parseFuelType(value: string): FuelType {
+  if (
+    value === 'Gasoline_90' ||
+    value === 'Gasoline_92' ||
+    value === 'Diesel' ||
+    value === 'Electric'
+  ) {
+    return value;
+  }
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'electric' || normalized === 'listrik') return 'Electric';
+  if (normalized === 'diesel' || normalized === 'solar') return 'Diesel';
+  if (normalized.includes('92') || normalized.includes('pertamax')) return 'Gasoline_92';
+  return 'Gasoline_90';
+}
+
+function mapVehicle(row: VehicleRow): Vehicle {
+  return {
+    id: row.vehicle_id,
+    name: row.name,
+    type: parseVehicleType(row.vehicle_type),
+    engineCapacity: row.engine_capacity,
+    fuelType: parseFuelType(row.fuel_type),
+    emissionMultiplier: row.emission_multiplier,
+    isActive: row.is_active === 1,
+  };
+}
+
+export async function saveVehiclesCache(userId: string, vehicles: Vehicle[]): Promise<void> {
+  const db = await getDb();
+  const updatedAt = new Date().toISOString();
+
+  await withTx(db, async (tx) => {
+    await tx.runAsync('DELETE FROM vehicles WHERE user_id = ?', userId);
+    for (const vehicle of vehicles) {
+      await tx.runAsync(
+        `INSERT INTO vehicles (
+          vehicle_id, user_id, name, vehicle_type, engine_capacity,
+          fuel_type, emission_multiplier, is_active, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          vehicle.id,
+          userId,
+          vehicle.name,
+          vehicle.type,
+          vehicle.engineCapacity,
+          vehicle.fuelType,
+          vehicle.emissionMultiplier,
+          vehicle.isActive ? 1 : 0,
+          updatedAt,
+        ],
+      );
+    }
+  });
+}
+
+export async function getCachedVehicles(userId: string): Promise<Vehicle[]> {
+  const db = await getDb();
+  const rows = await db.getAllAsync<VehicleRow>(
+    'SELECT * FROM vehicles WHERE user_id = ? ORDER BY is_active DESC, name ASC',
+    userId,
+  );
+  return rows.map(mapVehicle);
+}
+
+export async function getActiveCachedVehicle(userId: string): Promise<Vehicle | null> {
+  const db = await getDb();
+  const row = await db.getFirstAsync<VehicleRow>(
+    'SELECT * FROM vehicles WHERE user_id = ? AND is_active = 1 LIMIT 1',
+    userId,
+  );
+  return row ? mapVehicle(row) : null;
+}
+
+function parsePolygonJson(raw: string): GeoPoint[] | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return null;
+
+    const vertices: GeoPoint[] = [];
+    for (const item of parsed) {
+      if (
+        typeof item === 'object' &&
+        item !== null &&
+        'lat' in item &&
+        'lng' in item &&
+        typeof (item as { lat: unknown }).lat === 'number' &&
+        typeof (item as { lng: unknown }).lng === 'number' &&
+        Number.isFinite((item as { lat: number }).lat) &&
+        Number.isFinite((item as { lng: number }).lng)
+      ) {
+        vertices.push({
+          lat: (item as { lat: number }).lat,
+          lng: (item as { lng: number }).lng,
+        });
+      }
+    }
+
+    return vertices.length >= 3 ? vertices : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveGeofencesCache(geofences: CachedGeofence[]): Promise<void> {
+  const db = await getDb();
+  const updatedAt = new Date().toISOString();
+
+  await withTx(db, async (tx) => {
+    await tx.runAsync('DELETE FROM geofences');
+    for (const geofence of geofences) {
+      await tx.runAsync(
+        `INSERT INTO geofences (location_id, area_name, polygon_json, updated_at)
+         VALUES (?, ?, ?, ?)`,
+        [
+          geofence.locationId,
+          geofence.areaName,
+          JSON.stringify(geofence.vertices),
+          updatedAt,
+        ],
+      );
+    }
+  });
+}
+
+export async function getCachedGeofences(): Promise<CachedGeofence[]> {
+  const db = await getDb();
+  const rows = await db.getAllAsync<GeofenceRow>('SELECT * FROM geofences');
+  const result: CachedGeofence[] = [];
+
+  for (const row of rows) {
+    const vertices = parsePolygonJson(row.polygon_json);
+    if (!vertices) continue;
+    result.push({
+      locationId: row.location_id,
+      areaName: row.area_name,
+      vertices,
+    });
+  }
+
+  return result;
+}
+
+export async function getPendingTripCount(userId: string): Promise<number> {
+  const db = await getDb();
+  const row = await db.getFirstAsync<{ count: number }>(
+    "SELECT COUNT(*) AS count FROM trips WHERE user_id = ? AND sync_status = 'pending'",
+    userId,
+  );
+  return row?.count ?? 0;
 }

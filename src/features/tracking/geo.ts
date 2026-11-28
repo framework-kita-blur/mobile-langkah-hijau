@@ -42,3 +42,8 @@ export function pointInPolygon(point: GeoPoint, polygon: GeoPoint[]): boolean {
   }
   return inside;
 }
+
+/** Mengembalikan `true` jika titik berada di dalam salah satu poligon. */
+export function pointInAnyPolygon(point: GeoPoint, polygons: GeoPoint[][]): boolean {
+  return polygons.some((polygon) => pointInPolygon(point, polygon));
+}

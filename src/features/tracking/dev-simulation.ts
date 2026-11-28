@@ -25,9 +25,10 @@ export async function simulateTrip(
   let state: SessionState | null = null;
 
   for (let index = 0; index < POINT_COUNT; index += 1) {
+    const progress = index / (POINT_COUNT - 1);
     const point: TrackPoint = {
-      lat: -6.945 + index * 0.0013,
-      lng: 107.755 + index * 0.0011,
+      lat: -6.938 + progress * 0.014,
+      lng: 107.765 + progress * 0.007,
       speedMps: SPEED_MPS,
       accuracy: 5,
       timestamp: firstTimestamp + index * INTERVAL_MS,

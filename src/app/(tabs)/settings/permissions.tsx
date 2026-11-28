@@ -160,7 +160,8 @@ export default function PermissionsScreen() {
 
     setBusy(true);
     try {
-      const finished = await simulateTrip(user.id, buildSessionConfig(user.id));
+      const config = await buildSessionConfig(user.id);
+      const finished = await simulateTrip(user.id, config);
       if (!finished) {
         Alert.alert('Simulasi gagal', 'Tidak ada perjalanan yang memenuhi jarak minimum.');
         return;
@@ -171,8 +172,11 @@ export default function PermissionsScreen() {
         `Satu perjalanan tersimpan: ${formatDecimal(finished.distanceKm)} km, ` +
           `${formatDecimal(finished.emissionKg)} kg CO2, label ${finished.label}.`,
       );
-    } catch {
-      Alert.alert('Simulasi gagal', 'Terjadi kesalahan saat menyimpan perjalanan.');
+    } catch (error) {
+      Alert.alert(
+        'Simulasi gagal',
+        error instanceof Error ? error.message : 'Terjadi kesalahan saat menyimpan perjalanan.',
+      );
     } finally {
       setBusy(false);
     }

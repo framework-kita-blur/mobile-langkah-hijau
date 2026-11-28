@@ -10,9 +10,13 @@ import {
 } from 'react';
 
 import { stopTracking } from '@/features/tracking/background-task';
+import { clearTrackingConfig } from '@/features/tracking/db';
 import { setUnauthorizedHandler } from '@/lib/api';
 import { getStoredUser, getToken } from '@/lib/token-storage';
 import * as authService from '@/services/auth-service';
+import { fetchGeofences } from '@/services/geofence-service';
+import { autoSyncPendingTrips } from '@/services/sync-service';
+import { fetchVehicles } from '@/services/vehicle-service';
 import type { User } from '@/types/user';
 
 type AuthContextValue = {
@@ -27,17 +31,29 @@ type AuthContextValue = {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+async function bootstrapUserData(userId: string): Promise<void> {
+  await Promise.allSettled([
+    fetchGeofences(),
+    fetchVehicles(userId),
+    autoSyncPendingTrips(userId),
+  ]);
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
   const signIn = useCallback(async (email: string, password: string) => {
-    setUser(await authService.signIn(email, password));
+    const signedInUser = await authService.signIn(email, password);
+    setUser(signedInUser);
+    void bootstrapUserData(signedInUser.id);
   }, []);
 
   const signUp = useCallback(
     async (fullName: string, email: string, password: string, npm: string, faculty: string) => {
-      setUser(await authService.signUp(fullName, email, password, npm, faculty));
+      const signedInUser = await authService.signUp(fullName, email, password, npm, faculty);
+      setUser(signedInUser);
+      void bootstrapUserData(signedInUser.id);
     },
     [],
   );
@@ -47,6 +63,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       await stopTracking();
     } catch {
       // Jangan biarkan penghentian tracking menggagalkan logout.
+    }
+
+    try {
+      await clearTrackingConfig();
+    } catch {
+      // Tetap lanjutkan logout bila konfigurasi pelacakan gagal dibersihkan.
     }
 
     try {
@@ -73,6 +95,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const [token, storedUser] = await Promise.all([getToken(), getStoredUser()]);
         if (active && token && storedUser) {
           setUser(storedUser);
+          void bootstrapUserData(storedUser.id);
         } else if (active && (token || storedUser)) {
           await authService.signOut();
         }

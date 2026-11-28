@@ -31,7 +31,7 @@ export type StoredTrip = {
 export type TrackingConfig = {
   userId: string;
   vehicleId: string;
-  vehicleType: 'Motorcycle' | 'Car' | 'motorcycle' | 'car';
+  vehicleType: VehicleType;
   emissionFactor: number;
 };
 

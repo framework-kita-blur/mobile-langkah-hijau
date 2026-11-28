@@ -14,18 +14,13 @@ import { AppState } from 'react-native';
 import { brand } from '@/constants/brand';
 import { expireStaleSession } from '@/features/tracking/background-task';
 import { AuthProvider, useAuth } from '@/providers/auth-provider';
+import { autoSyncPendingTrips } from '@/services/sync-service';
 
 SplashScreen.preventAutoHideAsync();
 
-export default function RootLayout() {
-  useEffect(() => {
-    void expireStaleSession();
-    const subscription = AppState.addEventListener('change', (state) => {
-      if (state === 'active') void expireStaleSession();
-    });
-    return () => subscription.remove();
-  }, []);
+const FOREGROUND_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 
+export default function RootLayout() {
   const [fontsLoaded, fontError] = useFonts({
     Poppins_400Regular,
     Poppins_500Medium,
@@ -41,7 +36,35 @@ export default function RootLayout() {
 }
 
 function RootNavigator({ fontsReady }: { fontsReady: boolean }) {
-  const { isSignedIn, isLoading } = useAuth();
+  const { user, isSignedIn, isLoading } = useAuth();
+
+  useEffect(() => {
+    if (!user) return;
+
+    const runMaintenance = () => {
+      void (async () => {
+        try {
+          await expireStaleSession();
+        } catch {
+          // Jangan blokir sinkronisasi bila penutupan sesi usang gagal.
+        }
+        await autoSyncPendingTrips(user.id);
+      })();
+    };
+
+    runMaintenance();
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state === 'active') runMaintenance();
+    });
+    const interval = setInterval(() => {
+      if (AppState.currentState === 'active') runMaintenance();
+    }, FOREGROUND_SYNC_INTERVAL_MS);
+
+    return () => {
+      subscription.remove();
+      clearInterval(interval);
+    };
+  }, [user]);
 
   useEffect(() => {
     if (fontsReady && !isLoading) SplashScreen.hideAsync();

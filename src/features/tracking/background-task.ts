@@ -2,19 +2,21 @@ import * as Location from 'expo-location';
 import * as TaskManager from 'expo-task-manager';
 import { Platform } from 'react-native';
 
-import { getVehicles } from '@/services/data-service';
+import { getActiveGeofencePolygons } from '@/services/geofence-service';
+import { autoSyncPendingTrips } from '@/services/sync-service';
+import type { Vehicle } from '@/types/vehicle';
 
-import { CAMPUS_POLYGON } from './campus-geofence';
 import {
   clearSession,
+  clearTrackingConfig,
+  getActiveCachedVehicle,
   loadSession,
   loadTrackingConfig,
   saveSession,
   saveTrackingConfig,
   saveTrip,
-  type TrackingConfig,
 } from './db';
-import { EMISSION_FACTORS, emissionFactor } from './emission';
+import { emissionFactor } from './emission';
 import {
   checkExpiry,
   processPoint,
@@ -24,38 +26,53 @@ import {
 
 export const LOCATION_TASK_NAME = 'langkahhijau-location-task';
 
-type VehicleSnapshot = Omit<TrackingConfig, 'userId'>;
-
-function resolveActiveVehicle(): VehicleSnapshot {
-  const vehicle = getVehicles().find((item) => item.isActive);
-
+async function resolveActiveVehicle(userId: string): Promise<Vehicle> {
+  const vehicle = await getActiveCachedVehicle(userId);
   if (!vehicle) {
-    // TODO: ganti dengan kendaraan aktif dari backend saat endpoint tersedia.
-    return {
-      vehicleId: 'motor-default',
-      vehicleType: 'motorcycle',
-      emissionFactor: EMISSION_FACTORS.motorcycle,
-    };
+    throw new Error(
+      'Tambahkan dan aktifkan minimal satu kendaraan terlebih dahulu sebelum merekam perjalanan.',
+    );
   }
-
-  // TODO: id kendaraan mock ('v1') bukan UUID dari server. Simpan apa adanya
-  // sampai kendaraan terhubung ke backend, lalu ganti dengan id server.
-  return {
-    vehicleId: vehicle.id,
-    vehicleType: vehicle.type,
-    emissionFactor: emissionFactor(vehicle),
-  };
+  return vehicle;
 }
 
 /** Snapshot yang dipakai tracker nyata maupun simulasi pengembangan. */
-export function buildSessionConfig(userId: string): SessionConfig {
-  const snapshot = resolveActiveVehicle();
+export async function buildSessionConfig(userId: string): Promise<SessionConfig> {
+  const [vehicle, polygons] = await Promise.all([
+    resolveActiveVehicle(userId),
+    getActiveGeofencePolygons(),
+  ]);
+
   return {
     userId,
-    vehicleId: snapshot.vehicleId,
-    emissionFactor: snapshot.emissionFactor,
-    polygon: CAMPUS_POLYGON,
+    vehicleId: vehicle.id,
+    emissionFactor: emissionFactor(vehicle),
+    polygons,
   };
+}
+
+export async function syncTrackingConfigWithActiveVehicle(
+  userId: string,
+  vehicle: Vehicle | null,
+): Promise<void> {
+  const [config, active] = await Promise.all([loadTrackingConfig(), isTrackingActive()]);
+
+  if (vehicle === null) {
+    if (config?.userId === userId || active) {
+      await stopTracking();
+      await clearTrackingConfig();
+    }
+    return;
+  }
+
+  if (config?.userId === userId || active) {
+    await saveTrackingConfig({
+      userId,
+      vehicleId: vehicle.id,
+      vehicleType: vehicle.type,
+      emissionFactor: emissionFactor(vehicle),
+    });
+  }
 }
 
 if (Platform.OS !== 'web') {
@@ -66,17 +83,21 @@ if (Platform.OS !== 'web') {
       if (error || !data?.locations?.length) return;
 
       try {
-        const config = await loadTrackingConfig();
+        const [config, polygons] = await Promise.all([
+          loadTrackingConfig(),
+          getActiveGeofencePolygons(),
+        ]);
         if (!config) return;
 
         const sessionConfig: SessionConfig = {
           userId: config.userId,
           vehicleId: config.vehicleId,
           emissionFactor: config.emissionFactor,
-          polygon: CAMPUS_POLYGON,
+          polygons,
         };
 
         let state = await loadSession(config.userId);
+        let tripSaved = false;
 
         for (const location of data.locations) {
           const point: TrackPoint = {
@@ -90,13 +111,20 @@ if (Platform.OS !== 'web') {
           // Pakai waktu titik agar batch tertunda tidak langsung kedaluwarsa.
           const result = processPoint(state, point, point.timestamp, sessionConfig);
           state = result.state;
-          if (result.finished) await saveTrip(result.finished);
+          if (result.finished) {
+            await saveTrip(result.finished);
+            tripSaved = true;
+          }
         }
 
         if (state) {
           await saveSession(state);
         } else {
           await clearSession(config.userId);
+        }
+
+        if (tripSaved) {
+          void autoSyncPendingTrips(config.userId);
         }
       } catch {
         // Task latar belakang tidak boleh melempar error.
@@ -116,8 +144,13 @@ export async function startTracking(userId: string): Promise<void> {
     throw new Error('Izin lokasi latar belakang belum diberikan.');
   }
 
-  const snapshot = resolveActiveVehicle();
-  await saveTrackingConfig({ ...snapshot, userId });
+  const vehicle = await resolveActiveVehicle(userId);
+  await saveTrackingConfig({
+    userId,
+    vehicleId: vehicle.id,
+    vehicleType: vehicle.type,
+    emissionFactor: emissionFactor(vehicle),
+  });
 
   await Location.startLocationUpdatesAsync(LOCATION_TASK_NAME, {
     accuracy: Location.Accuracy.Balanced,
@@ -165,5 +198,6 @@ export async function expireStaleSession(now = Date.now()) {
 
   if (result.finished) await saveTrip(result.finished);
   await clearSession(config.userId);
+  if (result.finished) void autoSyncPendingTrips(config.userId);
   return result.finished ?? null;
 }

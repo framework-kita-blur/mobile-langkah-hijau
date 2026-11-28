@@ -1,4 +1,4 @@
-import { haversineKm, pointInPolygon, type GeoPoint } from './geo';
+import { haversineKm, pointInAnyPolygon, type GeoPoint } from './geo';
 
 /** Ambang bergerak: 20 km/jam dalam m/s. */
 export const MIN_MOVING_SPEED_MPS = 20 / 3.6;
@@ -24,7 +24,8 @@ export type SessionConfig = {
   vehicleId: string;
   /** Snapshot faktor emisi saat sesi dimulai. */
   emissionFactor: number;
-  polygon: GeoPoint[];
+  polygon?: GeoPoint[];
+  polygons?: GeoPoint[][];
 };
 
 export type SessionState = {
@@ -38,6 +39,8 @@ export type SessionState = {
   lastLat: number;
   lastLng: number;
   distanceKm: number;
+  startInsideCampus?: boolean;
+  lastInsideCampus?: boolean;
   insideCampus: boolean;
 };
 
@@ -86,6 +89,11 @@ function resolveSpeed(state: SessionState | null, point: TrackPoint): number | n
 function finalize(state: SessionState): FinishedTrip | undefined {
   if (state.distanceKm < MIN_TRIP_DISTANCE_KM) return undefined;
 
+  const isUnpad =
+    state.startInsideCampus !== undefined && state.lastInsideCampus !== undefined
+      ? state.startInsideCampus || state.lastInsideCampus
+      : state.insideCampus;
+
   return {
     userId: state.userId,
     vehicleId: state.vehicleId,
@@ -98,8 +106,12 @@ function finalize(state: SessionState): FinishedTrip | undefined {
     distanceKm: state.distanceKm,
     emissionKg: state.distanceKm * state.emissionFactor,
     emissionCategory: 'Scope_3',
-    label: state.insideCampus ? 'Unpad' : 'Pribadi',
+    label: isUnpad ? 'Unpad' : 'Pribadi',
   };
+}
+
+function resolvePolygons(config: SessionConfig): GeoPoint[][] {
+  return config.polygons ?? (config.polygon ? [config.polygon] : []);
 }
 
 function applyPoint(
@@ -113,9 +125,10 @@ function applyPoint(
   const speed = resolveSpeed(state, point);
   if (speed === null || speed < MIN_MOVING_SPEED_MPS) return state;
 
-  const insidePoint = pointInPolygon({ lat: point.lat, lng: point.lng }, config.polygon);
+  const polygons = resolvePolygons(config);
 
   if (!state) {
+    const startInside = pointInAnyPolygon({ lat: point.lat, lng: point.lng }, polygons);
     return {
       userId: config.userId,
       vehicleId: config.vehicleId,
@@ -127,9 +140,14 @@ function applyPoint(
       lastLat: point.lat,
       lastLng: point.lng,
       distanceKm: 0,
-      insideCampus: insidePoint,
+      startInsideCampus: startInside,
+      lastInsideCampus: startInside,
+      insideCampus: startInside,
     };
   }
+
+  const endInside = pointInAnyPolygon({ lat: point.lat, lng: point.lng }, polygons);
+  const startInside = state.startInsideCampus ?? state.insideCampus;
 
   const gap = point.timestamp - state.lastMovingAt;
   const addedKm =
@@ -146,7 +164,9 @@ function applyPoint(
     lastLat: point.lat,
     lastLng: point.lng,
     distanceKm: state.distanceKm + addedKm,
-    insideCampus: state.insideCampus || insidePoint,
+    startInsideCampus: startInside,
+    lastInsideCampus: endInside,
+    insideCampus: startInside || endInside,
   };
 }
 

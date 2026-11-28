@@ -1,8 +1,8 @@
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import * as Location from 'expo-location';
-import { useFocusEffect } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { useCallback, useState } from 'react';
-import { Alert, Linking, StyleSheet, Switch, View } from 'react-native';
+import { Alert, Linking, Platform, StyleSheet, Switch, View } from 'react-native';
 
 import { AppText } from '@/components/app-text';
 import { BackHeader } from '@/components/back-header';
@@ -15,9 +15,12 @@ import {
   startTracking,
   stopTracking,
 } from '@/features/tracking/background-task';
+import { getActiveCachedVehicle } from '@/features/tracking/db';
 import { simulateTrip } from '@/features/tracking/dev-simulation';
 import { formatDecimal } from '@/lib/format';
 import { useAuth } from '@/providers/auth-provider';
+import { getActiveGeofenceNames } from '@/services/geofence-service';
+import type { Vehicle } from '@/types/vehicle';
 
 type Permission = {
   key: 'push' | 'gps' | 'background';
@@ -50,26 +53,54 @@ function alertOpenSettings(title: string, message: string) {
 }
 
 export default function PermissionsScreen() {
+  const router = useRouter();
   const { user } = useAuth();
   const [foregroundGranted, setForegroundGranted] = useState(false);
   const [backgroundGranted, setBackgroundGranted] = useState(false);
   const [trackingActive, setTrackingActive] = useState(false);
+  const [activeVehicle, setActiveVehicle] = useState<Vehicle | null>(null);
+  const [geofenceNames, setGeofenceNames] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
 
+  const alertVehicleRequired = useCallback(() => {
+    Alert.alert(
+      'Kendaraan belum diatur',
+      'Tambahkan dan aktifkan minimal satu kendaraan terlebih dahulu sebelum mengaktifkan perekaman latar belakang.',
+      [
+        { text: 'Batal', style: 'cancel' },
+        { text: 'Buka Kendaraan', onPress: () => router.navigate('/vehicle') },
+      ],
+    );
+  }, [router]);
+
   const refresh = useCallback(async () => {
-    try {
-      const [foreground, background, active] = await Promise.all([
-        Location.getForegroundPermissionsAsync(),
-        Location.getBackgroundPermissionsAsync(),
-        isTrackingActive(),
-      ]);
+    const [vehicleResult, geofenceResult, trackingResult, permResult] = await Promise.allSettled([
+      user ? getActiveCachedVehicle(user.id) : Promise.resolve(null),
+      getActiveGeofenceNames(),
+      isTrackingActive(),
+      Platform.OS === 'web'
+        ? Promise.resolve(null)
+        : Promise.all([
+            Location.getForegroundPermissionsAsync(),
+            Location.getBackgroundPermissionsAsync(),
+          ]),
+    ]);
+
+    if (vehicleResult.status === 'fulfilled') {
+      setActiveVehicle(vehicleResult.value);
+    }
+    if (geofenceResult.status === 'fulfilled') {
+      setGeofenceNames(geofenceResult.value);
+    }
+    if (trackingResult.status === 'fulfilled') {
+      setTrackingActive(trackingResult.value);
+    }
+    if (permResult.status === 'fulfilled' && permResult.value) {
+      const [foreground, background] = permResult.value;
       setForegroundGranted(foreground.status === 'granted');
       setBackgroundGranted(background.status === 'granted');
-      setTrackingActive(active);
-    } catch {
-      // Biarkan status terakhir bila modul native belum tersedia.
     }
-  }, []);
+  }, [user]);
 
   useFocusEffect(
     useCallback(() => {
@@ -120,6 +151,11 @@ export default function PermissionsScreen() {
       return;
     }
 
+    if (!activeVehicle) {
+      alertVehicleRequired();
+      return;
+    }
+
     if (!foregroundGranted) {
       Alert.alert(
         'Aktifkan GPS dulu',
@@ -158,9 +194,15 @@ export default function PermissionsScreen() {
   const onSimulate = async () => {
     if (busy || !user) return;
 
+    if (!activeVehicle) {
+      alertVehicleRequired();
+      return;
+    }
+
     setBusy(true);
     try {
-      const finished = await simulateTrip(user.id, buildSessionConfig(user.id));
+      const config = await buildSessionConfig(user.id);
+      const finished = await simulateTrip(user.id, config);
       if (!finished) {
         Alert.alert('Simulasi gagal', 'Tidak ada perjalanan yang memenuhi jarak minimum.');
         return;
@@ -171,8 +213,11 @@ export default function PermissionsScreen() {
         `Satu perjalanan tersimpan: ${formatDecimal(finished.distanceKm)} km, ` +
           `${formatDecimal(finished.emissionKg)} kg CO2, label ${finished.label}.`,
       );
-    } catch {
-      Alert.alert('Simulasi gagal', 'Terjadi kesalahan saat menyimpan perjalanan.');
+    } catch (error) {
+      Alert.alert(
+        'Simulasi gagal',
+        error instanceof Error ? error.message : 'Terjadi kesalahan saat menyimpan perjalanan.',
+      );
     } finally {
       setBusy(false);
     }
@@ -216,6 +261,15 @@ export default function PermissionsScreen() {
           ))}
         </Card>
 
+        <Card style={styles.statusCard}>
+          <AppText size={13} color={activeVehicle ? brand.text : brand.warning}>
+            Kendaraan aktif: {activeVehicle ? activeVehicle.name : 'Belum ada (wajib diisi)'}
+          </AppText>
+          <AppText size={13} color={brand.grayDark}>
+            Area geofence: {geofenceNames.length > 0 ? geofenceNames.join(', ') : '-'}
+          </AppText>
+        </Card>
+
         {__DEV__ ? (
           <Card style={styles.dev}>
             <AppText weight="semibold" size={14} color={brand.primaryDark}>
@@ -245,5 +299,6 @@ const styles = StyleSheet.create({
   row: { flexDirection: 'row', alignItems: 'center', gap: 12, height: 60, paddingHorizontal: 16 },
   divider: { borderTopWidth: 1, borderTopColor: brand.border },
   label: { flex: 1 },
+  statusCard: { padding: 14, gap: 6 },
   dev: { padding: 16, gap: 8 },
 });

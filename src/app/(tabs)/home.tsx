@@ -1,17 +1,39 @@
 import { MaterialCommunityIcons } from '@expo/vector-icons';
+import * as Location from 'expo-location';
 import { useFocusEffect, useRouter } from 'expo-router';
 import { useCallback, useRef, useState } from 'react';
-import { ActivityIndicator, StyleSheet, View } from 'react-native';
+import {
+  ActivityIndicator,
+  Platform,
+  Pressable,
+  RefreshControl,
+  StyleSheet,
+  View,
+} from 'react-native';
 
 import { AppText } from '@/components/app-text';
 import { Button } from '@/components/button';
 import { Card } from '@/components/card';
 import { TabScreen } from '@/components/tab-screen';
 import { brand } from '@/constants/brand';
-import { ApiError } from '@/lib/api';
+import {
+  getTrips as getLocalTrips,
+  loadTrackingConfig,
+  type StoredTrip,
+} from '@/features/tracking/db';
 import { formatDateLabel, formatDecimal } from '@/lib/format';
-import { getMonthlySummary, getTrips, getVehicles } from '@/services/data-service';
+import { useAuth } from '@/providers/auth-provider';
+import {
+  computeOfflineMonthlySummary,
+  fromStoredTrip,
+  getMonthlySummary,
+  getTrips,
+  mergeMonthlySummaryWithPending,
+  mergeTrips,
+} from '@/services/data-service';
+import { getVehiclesOfflineFirst } from '@/services/vehicle-service';
 import { type MonthlySummary, type Trip } from '@/types/trip';
+import type { Vehicle } from '@/types/vehicle';
 
 function StatCard({ label, value, unit }: { label: string; value: number; unit: string }) {
   return (
@@ -32,42 +54,118 @@ function StatCard({ label, value, unit }: { label: string; value: number; unit: 
 
 export default function HomeScreen() {
   const router = useRouter();
+  const { user } = useAuth();
   const [summary, setSummary] = useState<MonthlySummary | null>(null);
   const [trips, setTrips] = useState<Trip[]>([]);
+  const [vehicles, setVehicles] = useState<Vehicle[]>([]);
+  const [vehiclesLoaded, setVehiclesLoaded] = useState(false);
+  const [pendingCount, setPendingCount] = useState(0);
+  const [permissionRevoked, setPermissionRevoked] = useState(false);
+  const [offlineNotice, setOfflineNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const requestId = useRef(0);
+  const hasLoadedOnce = useRef(false);
 
-  const load = useCallback(async () => {
-    const currentRequest = ++requestId.current;
-    setLoading(true);
-    setError(null);
+  const load = useCallback(
+    async ({ showSpinner = true }: { showSpinner?: boolean } = {}) => {
+      const currentRequest = ++requestId.current;
+      if (showSpinner) setLoading(true);
 
-    try {
-      const [nextSummary, nextTrips] = await Promise.all([getMonthlySummary(), getTrips()]);
-      if (currentRequest === requestId.current) {
-        setSummary(nextSummary);
-        setTrips(nextTrips);
+      const userId = user?.id ?? null;
+
+      const [summaryResult, serverTripsResult, localTripsResult, vehiclesResult, permissionResult] =
+        await Promise.allSettled([
+          getMonthlySummary(),
+          getTrips(),
+          userId ? getLocalTrips(userId) : Promise.resolve([] as StoredTrip[]),
+          userId
+            ? getVehiclesOfflineFirst(userId)
+            : Promise.resolve({
+                vehicles: [] as Vehicle[],
+                fromCache: false,
+                error: null as string | null,
+              }),
+          Promise.all([
+            loadTrackingConfig(),
+            Platform.OS === 'web'
+              ? Promise.resolve(null)
+              : Location.getBackgroundPermissionsAsync(),
+          ]),
+        ]);
+
+      if (currentRequest !== requestId.current) return;
+
+      const allLocal = localTripsResult.status === 'fulfilled' ? localTripsResult.value : [];
+      const localTrips = allLocal.map(fromStoredTrip);
+      const pendingTrips = allLocal.filter((trip) => trip.syncStatus === 'pending');
+      const serverTrips = serverTripsResult.status === 'fulfilled' ? serverTripsResult.value : [];
+      const mergedTrips = mergeTrips(localTrips, serverTrips);
+
+      setTrips(mergedTrips);
+      setPendingCount(pendingTrips.length);
+
+      if (summaryResult.status === 'fulfilled') {
+        const serverIds = new Set(serverTrips.map((trip) => trip.id));
+        setSummary(
+          mergeMonthlySummaryWithPending(
+            summaryResult.value,
+            pendingTrips.map(fromStoredTrip),
+            serverIds,
+          ),
+        );
+        setOfflineNotice(null);
+      } else {
+        setSummary(computeOfflineMonthlySummary(localTrips));
+        setOfflineNotice('Offline: menampilkan ringkasan berdasarkan data lokal di perangkat.');
       }
-    } catch (reason) {
-      if (currentRequest === requestId.current) {
-        setError(reason instanceof ApiError ? reason.message : 'Gagal memuat ringkasan emisi.');
+
+      if (vehiclesResult.status === 'fulfilled') {
+        const { vehicles: nextVehicles, fromCache, error: vehicleError } = vehiclesResult.value;
+        setVehicles(nextVehicles);
+        setVehiclesLoaded(Boolean(userId) && (!fromCache || !vehicleError || nextVehicles.length > 0));
+      } else {
+        setVehicles([]);
+        setVehiclesLoaded(false);
       }
-    } finally {
-      if (currentRequest === requestId.current) setLoading(false);
-    }
-  }, []);
+
+      if (permissionResult.status === 'fulfilled') {
+        const [trackingConfig, bgPermission] = permissionResult.value;
+        setPermissionRevoked(
+          Boolean(
+            userId &&
+              trackingConfig?.userId === userId &&
+              Platform.OS !== 'web' &&
+              bgPermission?.status !== 'granted',
+          ),
+        );
+      } else {
+        setPermissionRevoked(false);
+      }
+
+      hasLoadedOnce.current = true;
+      setLoading(false);
+      setRefreshing(false);
+    },
+    [user],
+  );
 
   useFocusEffect(
     useCallback(() => {
-      void load();
+      void load({ showSpinner: !hasLoadedOnce.current });
       return () => {
         requestId.current += 1;
       };
     }, [load]),
   );
 
-  const activeVehicle = getVehicles().find((vehicle) => vehicle.isActive);
+  const onRefresh = useCallback(() => {
+    setRefreshing(true);
+    void load({ showSpinner: false });
+  }, [load]);
+
+  const activeVehicle = vehicles.find((vehicle) => vehicle.isActive) ?? null;
+  const hasNoVehicles = vehiclesLoaded && vehicles.length === 0;
   const recentTrips = trips.slice(0, 3);
 
   const changeText = (() => {
@@ -91,7 +189,15 @@ export default function HomeScreen() {
   })();
 
   return (
-    <TabScreen>
+    <TabScreen
+      refreshControl={
+        <RefreshControl
+          refreshing={refreshing}
+          onRefresh={onRefresh}
+          colors={[brand.primary]}
+          tintColor={brand.primary}
+        />
+      }>
       {loading ? (
         <View style={styles.state}>
           <ActivityIndicator color={brand.primary} />
@@ -99,15 +205,58 @@ export default function HomeScreen() {
             Memuat ringkasan emisi...
           </AppText>
         </View>
-      ) : error ? (
-        <Card variant="outlined" style={styles.stateCard}>
-          <AppText size={13} color={brand.danger} style={styles.center}>
-            {error}
-          </AppText>
-          <Button label="Coba lagi" height={40} fontSize={14} onPress={() => void load()} />
-        </Card>
       ) : summary ? (
         <>
+          {offlineNotice ? (
+            <AppText size={12} color={brand.warning}>
+              {offlineNotice}
+            </AppText>
+          ) : null}
+
+          {hasNoVehicles ? (
+            <Card variant="tinted" style={styles.bannerCard}>
+              <AppText size={13} color={brand.primaryDark}>
+                Lengkapi profil kendaraan terlebih dahulu agar pelacakan perjalanan otomatis dan
+                perhitungan emisi karbon dapat berjalan.
+              </AppText>
+              <Button
+                label="Tambah Kendaraan"
+                height={38}
+                onPress={() => router.navigate('/vehicle')}
+              />
+            </Card>
+          ) : null}
+
+          {permissionRevoked ? (
+            <Card variant="outlined" style={[styles.bannerCard, styles.warningCard]}>
+              <AppText size={13} color={brand.warning}>
+                Izin lokasi latar belakang tidak aktif. Aktifkan kembali agar perjalananmu tetap
+                tercatat otomatis.
+              </AppText>
+              <Button
+                label="Atur Izin"
+                variant="outline"
+                height={36}
+                onPress={() => router.push('/settings/permissions')}
+              />
+            </Card>
+          ) : null}
+
+          {pendingCount > 0 ? (
+            <Card variant="plain" style={styles.pendingCard}>
+              <AppText size={12} color={brand.grayDark} style={styles.pendingText}>
+                {pendingCount} perjalanan belum disinkronkan ke server.
+              </AppText>
+              <Button
+                label="Sinkronkan"
+                variant="soft"
+                height={32}
+                fontSize={12}
+                onPress={() => router.navigate('/trip')}
+              />
+            </Card>
+          ) : null}
+
           <Card variant="tinted" style={styles.summary}>
             <AppText weight="semibold" size={14} color={brand.primary}>
               Emisi Karbon Bulan Ini
@@ -130,17 +279,31 @@ export default function HomeScreen() {
           </View>
           <View style={styles.row}>
             <StatCard label="Total Jarak Tempuh" value={summary.totalDistanceKm} unit="km" />
-            <Card variant="outlined" style={styles.stat}>
-              <AppText size={13} color={brand.gray}>
-                Kendaraan Dipilih
-              </AppText>
-              <View style={styles.vehicle}>
-                <MaterialCommunityIcons name="motorbike" size={26} color={brand.primary} />
-                <AppText weight="bold" size={16} color={brand.primary}>
-                  {activeVehicle?.name ?? '-'}
+            <Pressable
+              accessibilityRole="button"
+              style={styles.statPressable}
+              onPress={() => router.navigate('/vehicle')}>
+              <Card variant="outlined" style={styles.stat}>
+                <AppText size={13} color={brand.gray}>
+                  Kendaraan Dipilih
                 </AppText>
-              </View>
-            </Card>
+                <View style={styles.vehicle}>
+                  <MaterialCommunityIcons
+                    name={activeVehicle?.type === 'Car' ? 'car' : 'motorbike'}
+                    size={26}
+                    color={brand.primary}
+                  />
+                  <AppText
+                    weight="bold"
+                    size={16}
+                    color={brand.primary}
+                    numberOfLines={1}
+                    style={styles.vehicleName}>
+                    {activeVehicle?.name ?? 'Belum dipilih'}
+                  </AppText>
+                </View>
+              </Card>
+            </Pressable>
           </View>
 
           <Card variant="outlined" style={styles.recent}>
@@ -175,14 +338,39 @@ export default function HomeScreen() {
 
 const styles = StyleSheet.create({
   state: { alignItems: 'center', gap: 8, paddingVertical: 24 },
-  stateCard: { padding: 16, gap: 12 },
-  center: { textAlign: 'center' },
+  bannerCard: { padding: 12, gap: 10 },
+  warningCard: { borderColor: brand.warning },
+  pendingCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  pendingText: { flex: 1 },
   summary: { alignItems: 'center', gap: 8, paddingVertical: 20, paddingHorizontal: 16 },
   row: { flexDirection: 'row', gap: 12 },
-  stat: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 6, paddingVertical: 16, minHeight: 92 },
-  vehicle: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  statPressable: { flex: 1 },
+  stat: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 16,
+    paddingHorizontal: 8,
+    minHeight: 92,
+  },
+  vehicle: { flexDirection: 'row', alignItems: 'center', gap: 8, maxWidth: '100%' },
+  vehicleName: { flexShrink: 1 },
   recent: { padding: 12, gap: 8 },
   emptyRecent: { paddingVertical: 12, textAlign: 'center' },
-  recentRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', height: 44, paddingHorizontal: 8 },
+  recentRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    height: 44,
+    paddingHorizontal: 8,
+  },
   recentDivider: { borderTopWidth: 1, borderTopColor: brand.border },
 });

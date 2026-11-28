@@ -3,6 +3,9 @@
  *   npx --yes tsx src/features/tracking/session-engine.check.ts
  * Tidak memakai test runner atau dependency baru.
  */
+import type { FuelType, VehicleType } from '@/types/vehicle';
+
+import { calculateEmissionMultiplier } from './emission';
 import type { GeoPoint } from './geo';
 import {
   checkExpiry,
@@ -192,6 +195,118 @@ check('state bisa diserialisasi dan dipulihkan', () => {
 
   assert(restored.lastMovingAt === first.timestamp, 'state harus pulih');
   assert(restored.distanceKm === 0, 'jarak awal harus 0');
+});
+
+check('FR-006: start luar + tengah dalam kampus + end luar => Pribadi', () => {
+  const start = point(-0.02, 1_000);
+  const mid = point(0, 200_000);
+  const end = point(0.02, 400_000);
+
+  const step1 = processPoint(null, start, start.timestamp, baseConfig);
+  const step2 = processPoint(step1.state, mid, mid.timestamp, baseConfig);
+  const step3 = processPoint(step2.state, end, end.timestamp, baseConfig);
+  const expired = checkExpiry(step3.state, end.timestamp + SESSION_END_MS);
+
+  assert(expired.finished !== undefined, 'trip harus terbentuk');
+  assert(expired.finished?.label === 'Pribadi', 'label harus Pribadi saat start dan end di luar');
+});
+
+check('FR-006: start dalam kampus + end luar => Unpad', () => {
+  const start = point(0, 1_000);
+  const end = point(0.02, 200_000);
+
+  const step1 = processPoint(null, start, start.timestamp, baseConfig);
+  const step2 = processPoint(step1.state, end, end.timestamp, baseConfig);
+  const expired = checkExpiry(step2.state, end.timestamp + SESSION_END_MS);
+
+  assert(expired.finished !== undefined, 'trip harus terbentuk');
+  assert(expired.finished?.label === 'Unpad', 'label harus Unpad saat start di dalam');
+});
+
+check('FR-006: start luar + end dalam kampus => Unpad', () => {
+  const start = point(-0.02, 1_000);
+  const end = point(0, 200_000);
+
+  const step1 = processPoint(null, start, start.timestamp, baseConfig);
+  const step2 = processPoint(step1.state, end, end.timestamp, baseConfig);
+  const expired = checkExpiry(step2.state, end.timestamp + SESSION_END_MS);
+
+  assert(expired.finished !== undefined, 'trip harus terbentuk');
+  assert(expired.finished?.label === 'Unpad', 'label harus Unpad saat end di dalam');
+});
+
+check('multi-polygon: titik di dalam poligon kedua => Unpad', () => {
+  const config: SessionConfig = {
+    userId: baseConfig.userId,
+    vehicleId: baseConfig.vehicleId,
+    emissionFactor: baseConfig.emissionFactor,
+    polygons: [away, campus],
+  };
+  const start = point(0, 1_000);
+  const end = point(0.002, 21_000);
+
+  const step1 = processPoint(null, start, start.timestamp, config);
+  const step2 = processPoint(step1.state, end, end.timestamp, config);
+  const expired = checkExpiry(step2.state, end.timestamp + SESSION_END_MS);
+
+  assert(expired.finished !== undefined, 'trip harus terbentuk');
+  assert(expired.finished?.label === 'Unpad', 'label harus Unpad untuk poligon kedua');
+});
+
+check('FR-011: calculateEmissionMultiplier positif dan konsisten antar tipe, cc, dan bahan bakar', () => {
+  const vehicleTypes: VehicleType[] = ['Motorcycle', 'Car'];
+  const fuelTypes: FuelType[] = ['Gasoline_90', 'Gasoline_92', 'Diesel', 'Electric'];
+
+  const moto110 = calculateEmissionMultiplier({
+    type: 'Motorcycle',
+    engineCapacity: 110,
+    fuelType: 'Gasoline_90',
+  });
+  const moto150 = calculateEmissionMultiplier({
+    type: 'Motorcycle',
+    engineCapacity: 150,
+    fuelType: 'Gasoline_90',
+  });
+  const moto250 = calculateEmissionMultiplier({
+    type: 'Motorcycle',
+    engineCapacity: 250,
+    fuelType: 'Gasoline_90',
+  });
+  assert(moto110 > 0 && moto110 < moto150 && moto150 < moto250, 'cc tier motor harus naik');
+
+  const car1000 = calculateEmissionMultiplier({
+    type: 'Car',
+    engineCapacity: 1000,
+    fuelType: 'Gasoline_90',
+  });
+  const car1500 = calculateEmissionMultiplier({
+    type: 'Car',
+    engineCapacity: 1500,
+    fuelType: 'Gasoline_90',
+  });
+  const car2000 = calculateEmissionMultiplier({
+    type: 'Car',
+    engineCapacity: 2000,
+    fuelType: 'Gasoline_90',
+  });
+  assert(car1000 > 0 && car1000 < car1500 && car1500 < car2000, 'cc tier mobil harus naik');
+
+  for (const type of vehicleTypes) {
+    const cc = type === 'Motorcycle' ? 110 : 1000;
+    const electric = calculateEmissionMultiplier({ type, engineCapacity: cc, fuelType: 'Electric' });
+    assert(electric > 0, `Electric untuk ${type} harus > 0`);
+
+    for (const fuelType of fuelTypes) {
+      const value = calculateEmissionMultiplier({ type, engineCapacity: cc, fuelType });
+      assert(Number.isFinite(value) && value > 0, `emisi ${type}/${fuelType} harus positif`);
+      if (fuelType !== 'Electric') {
+        assert(
+          electric < value,
+          `Electric (${electric}) harus lebih rendah dari ${fuelType} (${value}) untuk ${type}`,
+        );
+      }
+    }
+  }
 });
 
 console.log(`\n${passed} pemeriksaan lulus.`);

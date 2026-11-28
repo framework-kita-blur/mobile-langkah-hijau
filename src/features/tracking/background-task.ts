@@ -2,19 +2,22 @@ import * as Location from 'expo-location';
 import * as TaskManager from 'expo-task-manager';
 import { Platform } from 'react-native';
 
-import { getVehicles } from '@/services/data-service';
+import { getStoredUser } from '@/lib/token-storage';
+import { getActiveGeofencePolygons } from '@/services/geofence-service';
+import { autoSyncPendingTrips } from '@/services/sync-service';
+import type { Vehicle } from '@/types/vehicle';
 
-import { CAMPUS_POLYGON } from './campus-geofence';
 import {
   clearSession,
+  clearTrackingConfig,
+  getActiveCachedVehicle,
   loadSession,
   loadTrackingConfig,
   saveSession,
   saveTrackingConfig,
   saveTrip,
-  type TrackingConfig,
 } from './db';
-import { EMISSION_FACTORS, emissionFactor } from './emission';
+import { emissionFactor } from './emission';
 import {
   checkExpiry,
   processPoint,
@@ -24,38 +27,79 @@ import {
 
 export const LOCATION_TASK_NAME = 'langkahhijau-location-task';
 
-type VehicleSnapshot = Omit<TrackingConfig, 'userId'>;
+const sessionLocks = new Map<string, Promise<void>>();
 
-function resolveActiveVehicle(): VehicleSnapshot {
-  const vehicle = getVehicles().find((item) => item.isActive);
+/** Menserialisasi pembaruan sesi pelacakan per pengguna agar tidak saling menimpa. */
+async function withSessionLock<T>(userId: string, fn: () => Promise<T>): Promise<T> {
+  const previous = sessionLocks.get(userId) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = previous.then(() => current);
+  sessionLocks.set(userId, tail);
 
-  if (!vehicle) {
-    // TODO: ganti dengan kendaraan aktif dari backend saat endpoint tersedia.
-    return {
-      vehicleId: 'motor-default',
-      vehicleType: 'motorcycle',
-      emissionFactor: EMISSION_FACTORS.motorcycle,
-    };
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (sessionLocks.get(userId) === tail) {
+      sessionLocks.delete(userId);
+    }
   }
+}
 
-  // TODO: id kendaraan mock ('v1') bukan UUID dari server. Simpan apa adanya
-  // sampai kendaraan terhubung ke backend, lalu ganti dengan id server.
-  return {
-    vehicleId: vehicle.id,
-    vehicleType: vehicle.type,
-    emissionFactor: emissionFactor(vehicle),
-  };
+async function resolveActiveVehicle(userId: string): Promise<Vehicle> {
+  const vehicle = await getActiveCachedVehicle(userId);
+  if (!vehicle) {
+    throw new Error(
+      'Tambahkan dan aktifkan minimal satu kendaraan terlebih dahulu sebelum merekam perjalanan.',
+    );
+  }
+  return vehicle;
 }
 
 /** Snapshot yang dipakai tracker nyata maupun simulasi pengembangan. */
-export function buildSessionConfig(userId: string): SessionConfig {
-  const snapshot = resolveActiveVehicle();
+export async function buildSessionConfig(userId: string): Promise<SessionConfig> {
+  const [vehicle, polygons] = await Promise.all([
+    resolveActiveVehicle(userId),
+    getActiveGeofencePolygons(),
+  ]);
+
   return {
     userId,
-    vehicleId: snapshot.vehicleId,
-    emissionFactor: snapshot.emissionFactor,
-    polygon: CAMPUS_POLYGON,
+    vehicleId: vehicle.id,
+    emissionFactor: emissionFactor(vehicle),
+    polygons,
   };
+}
+
+export async function syncTrackingConfigWithActiveVehicle(
+  userId: string,
+  vehicle: Vehicle | null,
+): Promise<void> {
+  const storedUser = await getStoredUser();
+  if (storedUser?.id !== userId) return;
+
+  const [config, active] = await Promise.all([loadTrackingConfig(), isTrackingActive()]);
+
+  if (vehicle === null) {
+    if (config?.userId === userId || (active && !config)) {
+      await stopTracking();
+      await clearTrackingConfig();
+    }
+    return;
+  }
+
+  if (config?.userId === userId || (active && !config)) {
+    await saveTrackingConfig({
+      userId,
+      vehicleId: vehicle.id,
+      vehicleType: vehicle.type,
+      emissionFactor: emissionFactor(vehicle),
+    });
+  }
 }
 
 if (Platform.OS !== 'web') {
@@ -66,37 +110,55 @@ if (Platform.OS !== 'web') {
       if (error || !data?.locations?.length) return;
 
       try {
-        const config = await loadTrackingConfig();
-        if (!config) return;
+        const [initialConfig, polygons] = await Promise.all([
+          loadTrackingConfig(),
+          getActiveGeofencePolygons(),
+        ]);
+        if (!initialConfig) return;
 
-        const sessionConfig: SessionConfig = {
-          userId: config.userId,
-          vehicleId: config.vehicleId,
-          emissionFactor: config.emissionFactor,
-          polygon: CAMPUS_POLYGON,
-        };
+        const finishedUserId = await withSessionLock(initialConfig.userId, async () => {
+          const config = await loadTrackingConfig();
+          if (!config || config.userId !== initialConfig.userId) return null;
 
-        let state = await loadSession(config.userId);
-
-        for (const location of data.locations) {
-          const point: TrackPoint = {
-            lat: location.coords.latitude,
-            lng: location.coords.longitude,
-            speedMps: location.coords.speed,
-            accuracy: location.coords.accuracy,
-            timestamp: location.timestamp,
+          const sessionConfig: SessionConfig = {
+            userId: config.userId,
+            vehicleId: config.vehicleId,
+            emissionFactor: config.emissionFactor,
+            polygons,
           };
 
-          // Pakai waktu titik agar batch tertunda tidak langsung kedaluwarsa.
-          const result = processPoint(state, point, point.timestamp, sessionConfig);
-          state = result.state;
-          if (result.finished) await saveTrip(result.finished);
-        }
+          let state = await loadSession(config.userId);
+          let tripSaved = false;
 
-        if (state) {
-          await saveSession(state);
-        } else {
-          await clearSession(config.userId);
+          for (const location of data.locations) {
+            const point: TrackPoint = {
+              lat: location.coords.latitude,
+              lng: location.coords.longitude,
+              speedMps: location.coords.speed,
+              accuracy: location.coords.accuracy,
+              timestamp: location.timestamp,
+            };
+
+            // Pakai waktu titik agar batch tertunda tidak langsung kedaluwarsa.
+            const result = processPoint(state, point, point.timestamp, sessionConfig);
+            state = result.state;
+            if (result.finished) {
+              await saveTrip(result.finished);
+              tripSaved = true;
+            }
+          }
+
+          if (state) {
+            await saveSession(state);
+          } else {
+            await clearSession(config.userId);
+          }
+
+          return tripSaved ? config.userId : null;
+        });
+
+        if (finishedUserId && (await getStoredUser())?.id === finishedUserId) {
+          void autoSyncPendingTrips(finishedUserId);
         }
       } catch {
         // Task latar belakang tidak boleh melempar error.
@@ -116,8 +178,13 @@ export async function startTracking(userId: string): Promise<void> {
     throw new Error('Izin lokasi latar belakang belum diberikan.');
   }
 
-  const snapshot = resolveActiveVehicle();
-  await saveTrackingConfig({ ...snapshot, userId });
+  const vehicle = await resolveActiveVehicle(userId);
+  await saveTrackingConfig({
+    userId,
+    vehicleId: vehicle.id,
+    vehicleType: vehicle.type,
+    emissionFactor: emissionFactor(vehicle),
+  });
 
   await Location.startLocationUpdatesAsync(LOCATION_TASK_NAME, {
     accuracy: Location.Accuracy.Balanced,
@@ -154,16 +221,26 @@ export async function isTrackingActive(): Promise<boolean> {
 
 /** Tutup sesi yang sudah lewat 2 jam tanpa titik bergerak. */
 export async function expireStaleSession(now = Date.now()) {
-  const config = await loadTrackingConfig();
-  if (!config) return null;
+  const initialConfig = await loadTrackingConfig();
+  if (!initialConfig) return null;
 
-  const state = await loadSession(config.userId);
-  if (!state) return null;
+  const finished = await withSessionLock(initialConfig.userId, async () => {
+    const config = await loadTrackingConfig();
+    if (!config || config.userId !== initialConfig.userId) return null;
 
-  const result = checkExpiry(state, now);
-  if (result.state) return null;
+    const state = await loadSession(config.userId);
+    if (!state) return null;
 
-  if (result.finished) await saveTrip(result.finished);
-  await clearSession(config.userId);
-  return result.finished ?? null;
+    const result = checkExpiry(state, now);
+    if (result.state) return null;
+
+    if (result.finished) await saveTrip(result.finished);
+    await clearSession(config.userId);
+    return result.finished ?? null;
+  });
+
+  if (finished && (await getStoredUser())?.id === initialConfig.userId) {
+    void autoSyncPendingTrips(initialConfig.userId);
+  }
+  return finished;
 }

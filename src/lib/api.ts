@@ -24,15 +24,15 @@ type RequestOptions = {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   body?: unknown;
   auth?: boolean;
+  tokenOverride?: string;
+  skipUnauthorizedHandler?: boolean;
 };
 
+const DEFAULT_API_URL = 'https://backend-langkah-hijau-dev.vercel.app';
+const SURFACED_ERROR_STATUSES = new Set([400, 404, 409, 422, 429]);
+
 function baseUrl(): string {
-  const url = process.env.EXPO_PUBLIC_API_URL?.trim();
-  if (!url) {
-    throw new ApiError(
-      'Alamat server belum diatur. Isi EXPO_PUBLIC_API_URL di file .env lalu build ulang aplikasi.',
-    );
-  }
+  const url = process.env.EXPO_PUBLIC_API_URL?.trim() || DEFAULT_API_URL;
   return url.replace(/\/+$/, '');
 }
 
@@ -50,7 +50,13 @@ function failureMessage(status: number, auth: boolean): string {
 
 export async function apiRequest<T>(
   path: string,
-  { method = 'GET', body, auth = false }: RequestOptions = {},
+  {
+    method = 'GET',
+    body,
+    auth = false,
+    tokenOverride,
+    skipUnauthorizedHandler = false,
+  }: RequestOptions = {},
 ): Promise<T> {
   const url = `${baseUrl()}${path}`;
   const headers: Record<string, string> = { Accept: 'application/json' };
@@ -59,13 +65,19 @@ export async function apiRequest<T>(
 
   if (auth) {
     let token: string | null;
-    try {
-      token = await getToken();
-    } catch {
-      throw new ApiError('Sesi tersimpan tidak dapat dibaca. Silakan masuk kembali.', null);
+    if (tokenOverride !== undefined) {
+      token = tokenOverride;
+    } else {
+      try {
+        token = await getToken();
+      } catch {
+        throw new ApiError('Sesi tersimpan tidak dapat dibaca. Silakan masuk kembali.', null);
+      }
     }
     if (!token) {
-      unauthorizedHandler?.();
+      if (tokenOverride === undefined && !skipUnauthorizedHandler) {
+        unauthorizedHandler?.();
+      }
       throw new ApiError('Sesi kamu telah berakhir. Silakan masuk kembali.', 401);
     }
     headers.Authorization = `Bearer ${token}`;
@@ -107,12 +119,12 @@ export async function apiRequest<T>(
   }
 
   if (!response.ok) {
-    if (auth && (response.status === 401 || response.status === 403)) {
+    if (auth && (response.status === 401 || response.status === 403) && !skipUnauthorizedHandler) {
       unauthorizedHandler?.();
     }
 
     const serverMessage =
-      response.status === 400 &&
+      SURFACED_ERROR_STATUSES.has(response.status) &&
       payload !== null &&
       typeof payload === 'object' &&
       typeof (payload as { message?: unknown }).message === 'string'

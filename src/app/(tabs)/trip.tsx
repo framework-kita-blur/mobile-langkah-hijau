@@ -1,17 +1,18 @@
 import { useFocusEffect } from 'expo-router';
 import { useCallback, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, StyleSheet, View } from 'react-native';
+import { ActivityIndicator, Alert, RefreshControl, StyleSheet, View } from 'react-native';
 
 import { AppText } from '@/components/app-text';
 import { Button } from '@/components/button';
 import { Card } from '@/components/card';
 import { TabScreen } from '@/components/tab-screen';
 import { brand } from '@/constants/brand';
-import { getPendingTrips, type StoredTrip } from '@/features/tracking/db';
+import { getTrips as getLocalTrips, type StoredTrip } from '@/features/tracking/db';
 import { ApiError } from '@/lib/api';
 import { formatDateLabel, formatDecimal, localDateKey } from '@/lib/format';
 import { useAuth } from '@/providers/auth-provider';
-import { getTrips, syncTrips } from '@/services/data-service';
+import { fromStoredTrip, getTrips, mergeTrips } from '@/services/data-service';
+import { syncPendingTrips } from '@/services/sync-service';
 import { type Trip } from '@/types/trip';
 
 type TripGroup = {
@@ -19,34 +20,6 @@ type TripGroup = {
   dateLabel: string;
   trips: Trip[];
 };
-
-function durationMinutes(startTime: string, endTime: string): number {
-  const durationMs = Date.parse(endTime) - Date.parse(startTime);
-  if (!Number.isFinite(durationMs) || durationMs < 0) return 0;
-  return Math.round(durationMs / 60_000);
-}
-
-function fromStoredTrip(stored: StoredTrip): Trip {
-  return {
-    id: stored.activityId,
-    startTime: stored.startTime,
-    endTime: stored.endTime,
-    distanceKm: stored.mileageKm,
-    durationMin: durationMinutes(stored.startTime, stored.endTime),
-    emissionKg: stored.producedEmissionKg,
-    label: stored.geofenceLabel,
-  };
-}
-
-function mergeTrips(local: Trip[], server: Trip[]): Trip[] {
-  const byId = new Map<string, Trip>();
-  for (const trip of [...local, ...server]) {
-    if (!byId.has(trip.id)) byId.set(trip.id, trip);
-  }
-  return [...byId.values()].sort(
-    (a, b) => Date.parse(b.startTime) - Date.parse(a.startTime),
-  );
-}
 
 function groupByDate(trips: Trip[]): TripGroup[] {
   const groups = new Map<string, TripGroup>();
@@ -67,81 +40,144 @@ function groupByDate(trips: Trip[]): TripGroup[] {
 }
 
 function errorMessage(reason: unknown, fallback: string): string {
-  return reason instanceof ApiError ? reason.message : fallback;
+  if (reason instanceof ApiError) return reason.message;
+  if (reason instanceof Error && reason.message) return reason.message;
+  return fallback;
 }
 
 export default function TripScreen() {
   const { user } = useAuth();
   const [trips, setTrips] = useState<Trip[]>([]);
+  const [pendingIds, setPendingIds] = useState<Set<string>>(() => new Set());
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
   const requestId = useRef(0);
+  const hasLoadedOnce = useRef(false);
 
-  const load = useCallback(async () => {
-    const currentRequest = ++requestId.current;
-    setLoading(true);
-    setError(null);
-    setNotice(null);
+  const load = useCallback(
+    async ({ showSpinner = true }: { showSpinner?: boolean } = {}) => {
+      const currentRequest = ++requestId.current;
+      if (showSpinner) setLoading(true);
+      setError(null);
+      setNotice(null);
 
-    const [localResult, serverResult] = await Promise.allSettled([
-      user ? getPendingTrips(user.id) : Promise.resolve([] as StoredTrip[]),
-      getTrips(),
-    ]);
+      const [localResult, serverResult] = await Promise.allSettled([
+        user ? getLocalTrips(user.id) : Promise.resolve([] as StoredTrip[]),
+        getTrips(),
+      ]);
 
-    if (currentRequest !== requestId.current) return;
+      if (currentRequest !== requestId.current) return;
 
-    const local = localResult.status === 'fulfilled' ? localResult.value.map(fromStoredTrip) : [];
-    const server = serverResult.status === 'fulfilled' ? serverResult.value : [];
-    const merged = mergeTrips(local, server);
-
-    setTrips(merged);
-
-    const localError =
-      localResult.status === 'rejected'
-        ? errorMessage(localResult.reason, 'Perjalanan lokal tidak dapat dibaca.')
-        : null;
-    const serverError =
-      serverResult.status === 'rejected'
-        ? errorMessage(serverResult.reason, 'Gagal memuat riwayat dari server.')
-        : null;
-
-    if (merged.length === 0 && (serverError || localError)) {
-      setError(serverError ?? localError);
-    } else if (merged.length > 0 && (serverError || localError)) {
-      setNotice(
-        serverError
-          ? 'Offline: hanya perjalanan tersimpan di perangkat yang ditampilkan.'
-          : 'Sebagian perjalanan lokal tidak dapat dibaca.',
+      const localRows = localResult.status === 'fulfilled' ? localResult.value : [];
+      const nextPendingIds = new Set(
+        localRows.filter((row) => row.syncStatus === 'pending').map((row) => row.activityId),
       );
-    }
+      const local = localRows.map(fromStoredTrip);
+      const server = serverResult.status === 'fulfilled' ? serverResult.value : [];
+      const merged = mergeTrips(local, server);
 
-    setLoading(false);
-  }, [user]);
+      setTrips(merged);
+      setPendingIds(nextPendingIds);
+
+      const localError =
+        localResult.status === 'rejected'
+          ? errorMessage(localResult.reason, 'Perjalanan lokal tidak dapat dibaca.')
+          : null;
+      const serverError =
+        serverResult.status === 'rejected'
+          ? errorMessage(serverResult.reason, 'Gagal memuat riwayat dari server.')
+          : null;
+
+      if (merged.length === 0 && (serverError || localError)) {
+        setError(serverError ?? localError);
+      } else if (merged.length > 0 && (serverError || localError)) {
+        setNotice(
+          serverError
+            ? 'Offline: hanya perjalanan tersimpan di perangkat yang ditampilkan.'
+            : 'Sebagian perjalanan lokal tidak dapat dibaca.',
+        );
+      }
+
+      hasLoadedOnce.current = true;
+      setLoading(false);
+      setRefreshing(false);
+    },
+    [user],
+  );
 
   useFocusEffect(
     useCallback(() => {
-      void load();
+      void load({ showSpinner: !hasLoadedOnce.current });
       return () => {
         requestId.current += 1;
       };
     }, [load]),
   );
 
+  const onRefresh = useCallback(() => {
+    setRefreshing(true);
+    void load({ showSpinner: false });
+  }, [load]);
+
   const groups = useMemo(() => groupByDate(trips), [trips]);
+  const pendingCount = pendingIds.size;
 
   const onSync = async () => {
+    if (!user || syncing) return;
+
     setSyncing(true);
-    // TODO: sinkronisasi nyata ke backend belum dikerjakan. Data SQLite sudah
-    // berstatus pending dan menunggu fase sinkronisasi.
-    await syncTrips();
-    setSyncing(false);
+    try {
+      const result = await syncPendingTrips(user.id);
+      if (result.synced > 0) {
+        Alert.alert(
+          'Sinkronisasi berhasil',
+          `${result.synced} perjalanan berhasil dikirim ke server.${
+            result.skippedInvalid > 0
+              ? ` (${result.skippedInvalid} data lama tidak valid dilewati.)`
+              : ''
+          }`,
+        );
+      } else if (result.skippedInvalid > 0) {
+        Alert.alert(
+          'Sinkronisasi selesai',
+          `Tidak ada perjalanan valid baru untuk dikirim (${result.skippedInvalid} data lama tidak valid dilewati).`,
+        );
+      } else {
+        Alert.alert('Sudah tersinkron', 'Semua perjalananmu sudah tersinkron dengan server.');
+      }
+    } catch (reason) {
+      Alert.alert(
+        'Sinkronisasi gagal',
+        errorMessage(reason, 'Tidak dapat mengirim data perjalanan. Periksa koneksi internetmu.'),
+      );
+    } finally {
+      setSyncing(false);
+      await load({ showSpinner: false });
+    }
   };
 
   return (
-    <TabScreen>
-      <Button label="Sinkronkan Data" height={40} fontSize={15} loading={syncing} onPress={onSync} />
+    <TabScreen
+      refreshControl={
+        <RefreshControl
+          refreshing={refreshing}
+          onRefresh={onRefresh}
+          colors={[brand.primary]}
+          tintColor={brand.primary}
+        />
+      }>
+      <Button
+        label={
+          pendingCount > 0 ? `Sinkronkan Data (${pendingCount} tertunda)` : 'Sinkronkan Data'
+        }
+        height={40}
+        fontSize={15}
+        loading={syncing}
+        onPress={onSync}
+      />
 
       {notice ? (
         <AppText size={12} color={brand.warning}>
@@ -175,20 +211,43 @@ export default function TripScreen() {
             <AppText weight="semibold" size={14} color={brand.text}>
               {group.dateLabel}
             </AppText>
-            {group.trips.map((trip) => (
-              <View key={trip.id} style={styles.trip}>
-                <View style={styles.details}>
-                  <AppText size={13}>Jarak Tempuh: {formatDecimal(trip.distanceKm)} KM</AppText>
-                  <AppText size={13}>Lama Perjalanan: {trip.durationMin} Menit</AppText>
-                  <AppText size={13}>Emisi Karbon: {formatDecimal(trip.emissionKg)} Kg CO2</AppText>
+            {group.trips.map((trip) => {
+              const isCampus = trip.label === 'Unpad';
+              const isPending = pendingIds.has(trip.id);
+
+              return (
+                <View key={trip.id} style={styles.trip}>
+                  <View style={styles.details}>
+                    <AppText size={13}>Jarak Tempuh: {formatDecimal(trip.distanceKm)} KM</AppText>
+                    <AppText size={13}>Lama Perjalanan: {trip.durationMin} Menit</AppText>
+                    <AppText size={13}>
+                      Emisi Karbon: {formatDecimal(trip.emissionKg)} Kg CO2
+                    </AppText>
+                  </View>
+                  <View style={styles.rightCol}>
+                    <View
+                      style={[
+                        styles.badge,
+                        isCampus ? styles.badgeCampus : styles.badgePersonal,
+                      ]}>
+                      <AppText
+                        weight="semibold"
+                        size={11}
+                        color={isCampus ? brand.white : brand.primary}>
+                        {trip.label}
+                      </AppText>
+                    </View>
+                    {isPending ? (
+                      <View style={styles.pendingPill}>
+                        <AppText weight="medium" size={10} color={brand.grayDark}>
+                          Menunggu Sinkron
+                        </AppText>
+                      </View>
+                    ) : null}
+                  </View>
                 </View>
-                <View style={styles.badge}>
-                  <AppText weight="semibold" size={11} color={brand.white}>
-                    {trip.label}
-                  </AppText>
-                </View>
-              </View>
-            ))}
+              );
+            })}
           </Card>
         ))
       )}
@@ -205,10 +264,24 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 8,
     backgroundColor: brand.cream,
     borderRadius: 8,
     padding: 12,
   },
-  details: { gap: 2 },
-  badge: { backgroundColor: brand.primary, borderRadius: 8, paddingHorizontal: 16, paddingVertical: 4 },
+  details: { flex: 1, gap: 2 },
+  rightCol: { alignItems: 'flex-end', gap: 6 },
+  badge: { borderRadius: 8, paddingHorizontal: 16, paddingVertical: 4 },
+  badgeCampus: { backgroundColor: brand.primary },
+  badgePersonal: {
+    backgroundColor: brand.softGreen,
+    borderWidth: 1,
+    borderColor: brand.primary,
+  },
+  pendingPill: {
+    backgroundColor: brand.muted,
+    borderRadius: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
 });

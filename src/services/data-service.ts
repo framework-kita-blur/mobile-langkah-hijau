@@ -1,9 +1,8 @@
 /**
- * SERVICE: data perjalanan dan ringkasan emisi dari backend.
- * Kendaraan dan sinkronisasi masih memakai placeholder sampai fase berikutnya.
+ * SERVICE: data perjalanan dan ringkasan emisi dari backend serta helper offline-first.
  */
+import type { StoredTrip } from '@/features/tracking/db';
 import { apiRequest } from '@/lib/api';
-import { mockVehicles, type Vehicle } from '@/data/mock';
 import type { MonthlySummary, Trip } from '@/types/trip';
 
 type Activity = {
@@ -32,9 +31,124 @@ function asNumber(value: unknown): number {
 }
 
 function durationMinutes(startTime: string, endTime: string): number {
-  const durationMs = new Date(endTime).getTime() - new Date(startTime).getTime();
+  const durationMs = Date.parse(endTime) - Date.parse(startTime);
   if (!Number.isFinite(durationMs) || durationMs < 0) return 0;
   return Math.round(durationMs / 60_000);
+}
+
+export function fromStoredTrip(stored: StoredTrip): Trip {
+  return {
+    id: stored.activityId,
+    startTime: stored.startTime,
+    endTime: stored.endTime,
+    distanceKm: stored.mileageKm,
+    durationMin: durationMinutes(stored.startTime, stored.endTime),
+    emissionKg: stored.producedEmissionKg,
+    label: stored.geofenceLabel,
+  };
+}
+
+export function mergeTrips(local: Trip[], server: Trip[]): Trip[] {
+  const byId = new Map<string, Trip>();
+  for (const trip of server) {
+    byId.set(trip.id, trip);
+  }
+  for (const trip of local) {
+    if (!byId.has(trip.id)) {
+      byId.set(trip.id, trip);
+    }
+  }
+  return [...byId.values()].sort(
+    (a, b) => Date.parse(b.startTime) - Date.parse(a.startTime),
+  );
+}
+
+export function computeOfflineMonthlySummary(
+  trips: Trip[],
+  now = new Date(),
+): MonthlySummary {
+  const startOfCurrentMonth = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+  const startOfLastMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1).getTime();
+
+  let currentEmission = 0;
+  let commutingKg = 0;
+  let personalKg = 0;
+  let totalDistanceKm = 0;
+  let activityCount = 0;
+  let lastEmission = 0;
+
+  for (const trip of trips) {
+    const startMs = Date.parse(trip.startTime);
+    if (!Number.isFinite(startMs)) continue;
+
+    if (startMs >= startOfCurrentMonth) {
+      currentEmission += trip.emissionKg;
+      if (trip.label === 'Unpad') {
+        commutingKg += trip.emissionKg;
+      } else {
+        personalKg += trip.emissionKg;
+      }
+      totalDistanceKm += trip.distanceKm;
+      activityCount += 1;
+    } else if (startMs >= startOfLastMonth) {
+      lastEmission += trip.emissionKg;
+    }
+  }
+
+  const changePercent =
+    lastEmission > 0
+      ? Number((((currentEmission - lastEmission) / lastEmission) * 100).toFixed(2))
+      : 0;
+
+  return {
+    emissionKg: currentEmission,
+    changePercent,
+    commutingKg,
+    personalKg,
+    totalDistanceKm,
+    activityCount,
+  };
+}
+
+export function mergeMonthlySummaryWithPending(
+  serverSummary: MonthlySummary,
+  pendingTrips: Trip[],
+  serverTripIds: ReadonlySet<string>,
+  now = new Date(),
+): MonthlySummary {
+  const startOfCurrentMonth = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+
+  let extraEmission = 0;
+  let extraCommuting = 0;
+  let extraPersonal = 0;
+  let extraDistance = 0;
+  let extraCount = 0;
+
+  for (const trip of pendingTrips) {
+    if (serverTripIds.has(trip.id)) continue;
+    const startMs = Date.parse(trip.startTime);
+    if (!Number.isFinite(startMs) || startMs < startOfCurrentMonth) continue;
+
+    extraEmission += trip.emissionKg;
+    if (trip.label === 'Unpad') {
+      extraCommuting += trip.emissionKg;
+    } else {
+      extraPersonal += trip.emissionKg;
+    }
+    extraDistance += trip.distanceKm;
+    extraCount += 1;
+  }
+
+  if (extraCount === 0) return serverSummary;
+
+  return {
+    emissionKg: serverSummary.emissionKg + extraEmission,
+    changePercent: serverSummary.changePercent,
+    commutingKg: serverSummary.commutingKg + extraCommuting,
+    personalKg: serverSummary.personalKg + extraPersonal,
+    totalDistanceKm: serverSummary.totalDistanceKm + extraDistance,
+    activityCount: serverSummary.activityCount + extraCount,
+  };
 }
 
 export async function getTrips(): Promise<Trip[]> {
@@ -50,7 +164,7 @@ export async function getTrips(): Promise<Trip[]> {
       emissionKg: asNumber(activity.produced_emission),
       label: activity.geofence_label,
     }))
-    .sort((a, b) => new Date(b.startTime).getTime() - new Date(a.startTime).getTime());
+    .sort((a, b) => Date.parse(b.startTime) - Date.parse(a.startTime));
 }
 
 export async function getMonthlySummary(): Promise<MonthlySummary> {
@@ -65,15 +179,4 @@ export async function getMonthlySummary(): Promise<MonthlySummary> {
     totalDistanceKm: asNumber(summary.total_mileage_km),
     activityCount: asNumber(summary.total_activities_count),
   };
-}
-
-/** TODO: ganti dengan data kendaraan dari backend pada fase berikutnya. */
-export function getVehicles(): Vehicle[] {
-  return mockVehicles;
-}
-
-/** TODO: sinkronisasi data pending ke backend belum dikerjakan. */
-export async function syncTrips(): Promise<{ synced: number }> {
-  await new Promise<void>((resolve) => setTimeout(resolve, 800));
-  return { synced: 0 };
 }

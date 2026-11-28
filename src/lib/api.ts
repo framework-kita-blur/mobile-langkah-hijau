@@ -26,13 +26,11 @@ type RequestOptions = {
   auth?: boolean;
 };
 
+const DEFAULT_API_URL = 'https://backend-langkah-hijau-dev.vercel.app';
+const SURFACED_ERROR_STATUSES = new Set([400, 404, 409, 422, 429]);
+
 function baseUrl(): string {
-  const url = process.env.EXPO_PUBLIC_API_URL?.trim();
-  if (!url) {
-    throw new ApiError(
-      'Alamat server belum diatur. Isi EXPO_PUBLIC_API_URL di file .env lalu build ulang aplikasi.',
-    );
-  }
+  const url = process.env.EXPO_PUBLIC_API_URL?.trim() || DEFAULT_API_URL;
   return url.replace(/\/+$/, '');
 }
 
@@ -112,7 +110,7 @@ export async function apiRequest<T>(
     }
 
     const serverMessage =
-      response.status === 400 &&
+      SURFACED_ERROR_STATUSES.has(response.status) &&
       payload !== null &&
       typeof payload === 'object' &&
       typeof (payload as { message?: unknown }).message === 'string'

@@ -1,17 +1,60 @@
 import type { GeoPoint } from './geo';
 
+export type CachedGeofence = {
+  locationId: string;
+  areaName: string;
+  vertices: GeoPoint[];
+};
+
 /**
- * TODO: PLACEHOLDER. Ganti dengan data dari GET /api/geofence (format
- * polygon_vertices belum didokumentasikan backend) atau koordinat resmi.
- *
- * Poligon kasar di sekitar kampus Unpad Jatinangor (pusat ~-6.9275, 107.7710).
- * Bentuk ini TIDAK akurat dan hanya untuk pengembangan offline.
+ * Poligon resmi Kampus Unpad Jatinangor (diselaraskan dengan backend/prisma/seed.ts)
+ * sebagai cadangan offline sebelum data geofence disinkronkan dari server.
  */
-export const CAMPUS_POLYGON: GeoPoint[] = [
-  { lat: -6.9365, lng: 107.7625 },
-  { lat: -6.9205, lng: 107.7605 },
-  { lat: -6.9145, lng: 107.771 },
-  { lat: -6.9195, lng: 107.7825 },
-  { lat: -6.9325, lng: 107.784 },
-  { lat: -6.939, lng: 107.7735 },
-];
+export const DEFAULT_CAMPUS_GEOFENCE: CachedGeofence = {
+  locationId: '11111111-1111-4111-8111-111111111101',
+  areaName: 'Kampus Unpad Jatinangor - Area Utama',
+  vertices: [
+    { lat: -6.932800054906501, lng: 107.77199640626479 },
+    { lat: -6.9315281624451845, lng: 107.7761378240663 },
+    { lat: -6.931850973254801, lng: 107.7771031337599 },
+    { lat: -6.93110527212226, lng: 107.77799389420287 },
+    { lat: -6.930476788198792, lng: 107.77866786560026 },
+    { lat: -6.9286829126091565, lng: 107.77905543764432 },
+    { lat: -6.926474118504427, lng: 107.77813502909946 },
+    { lat: -6.926646632051156, lng: 107.77742173908348 },
+    { lat: -6.925818311097721, lng: 107.77677865422747 },
+    { lat: -6.9252321547749665, lng: 107.77684116138406 },
+    { lat: -6.9244876589468864, lng: 107.77583748855473 },
+    { lat: -6.921992708307297, lng: 107.77358161116635 },
+    { lat: -6.920880114776362, lng: 107.77432293326679 },
+    { lat: -6.919508712137127, lng: 107.77378993454167 },
+    { lat: -6.919389000629277, lng: 107.774204129346 },
+    { lat: -6.918550553510062, lng: 107.77405931097569 },
+    { lat: -6.9172700740993065, lng: 107.77463729215835 },
+    { lat: -6.916003968555493, lng: 107.77451866965484 },
+    { lat: -6.91502807882162, lng: 107.77512701800393 },
+    { lat: -6.912923193727081, lng: 107.77459447854237 },
+    { lat: -6.911041312789162, lng: 107.77396922270205 },
+    { lat: -6.910243152808387, lng: 107.77350095354043 },
+    { lat: -6.9093609545540895, lng: 107.77334726853063 },
+    { lat: -6.910160892752522, lng: 107.76975346025532 },
+    { lat: -6.911818036371451, lng: 107.76734316394797 },
+    { lat: -6.913881996476601, lng: 107.76834512409862 },
+    { lat: -6.914881773191612, lng: 107.76879608025965 },
+    { lat: -6.915709919485721, lng: 107.76764004029638 },
+    { lat: -6.9177968860194134, lng: 107.76938274506807 },
+    { lat: -6.921145561257431, lng: 107.76959130099503 },
+    { lat: -6.921715286683711, lng: 107.76888079319511 },
+    { lat: -6.922224846811863, lng: 107.7689940666604 },
+    { lat: -6.924137557219195, lng: 107.76983090661462 },
+    { lat: -6.925702427032407, lng: 107.7696771711233 },
+    { lat: -6.926841750021725, lng: 107.7706621480947 },
+    { lat: -6.928381948630902, lng: 107.77109760100392 },
+    { lat: -6.929817692503572, lng: 107.77106798300721 },
+    { lat: -6.930973219398519, lng: 107.77146352892906 },
+  ],
+};
+
+export const DEFAULT_CAMPUS_POLYGONS: GeoPoint[][] = [DEFAULT_CAMPUS_GEOFENCE.vertices];
+
+export const CAMPUS_POLYGON: GeoPoint[] = DEFAULT_CAMPUS_GEOFENCE.vertices;

@@ -5,6 +5,7 @@ import {
   type StoredTrip,
 } from '@/features/tracking/db';
 import { apiRequest } from '@/lib/api';
+import { getStoredUser, getToken } from '@/lib/token-storage';
 
 export type SyncResult = {
   synced: number;
@@ -22,6 +23,7 @@ const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 const MAX_BATCH_SIZE = 100;
 
 const inFlightByUser = new Map<string, Promise<SyncResult>>();
+const rerunRequested = new Set<string>();
 
 function isValidLat(lat: number): boolean {
   return Number.isFinite(lat) && lat >= -90 && lat <= 90;
@@ -64,6 +66,11 @@ function isValidTrip(trip: StoredTrip): boolean {
 }
 
 async function runSync(userId: string): Promise<SyncResult> {
+  const [storedUser, token] = await Promise.all([getStoredUser(), getToken()]);
+  if (!token || storedUser?.id !== userId) {
+    return { synced: 0, skippedInvalid: 0, remaining: await getPendingTripCount(userId) };
+  }
+
   const pending = await getPendingTrips(userId);
   const valid = pending.filter(isValidTrip);
   const skippedInvalid = pending.length - valid.length;
@@ -71,12 +78,19 @@ async function runSync(userId: string): Promise<SyncResult> {
   let synced = 0;
 
   for (let offset = 0; offset < valid.length; offset += MAX_BATCH_SIZE) {
+    const [currentUser, currentToken] = await Promise.all([getStoredUser(), getToken()]);
+    if (currentUser?.id !== userId || currentToken !== token) {
+      break;
+    }
+
     const batch = valid.slice(offset, offset + MAX_BATCH_SIZE);
     const batchIds = new Set(batch.map((trip) => trip.activityId));
 
     const response = await apiRequest<SyncBatchResponse>('/api/activity/sync', {
       method: 'POST',
       auth: true,
+      tokenOverride: token,
+      skipUnauthorizedHandler: true,
       body: {
         activities: batch.map((trip) => ({
           activity_id: trip.activityId,
@@ -117,13 +131,28 @@ async function runSync(userId: string): Promise<SyncResult> {
 
 export function syncPendingTrips(userId: string): Promise<SyncResult> {
   const existing = inFlightByUser.get(userId);
-  if (existing) return existing;
+  if (existing) {
+    rerunRequested.add(userId);
+    return existing;
+  }
 
-  const promise = runSync(userId).finally(() => {
-    if (inFlightByUser.get(userId) === promise) {
-      inFlightByUser.delete(userId);
+  let promise!: Promise<SyncResult>;
+  promise = (async () => {
+    try {
+      let result = await runSync(userId);
+      while (rerunRequested.delete(userId)) {
+        const storedUser = await getStoredUser();
+        if (storedUser?.id !== userId) break;
+        result = await runSync(userId);
+      }
+      return result;
+    } finally {
+      rerunRequested.delete(userId);
+      if (inFlightByUser.get(userId) === promise) {
+        inFlightByUser.delete(userId);
+      }
     }
-  });
+  })();
 
   inFlightByUser.set(userId, promise);
   return promise;

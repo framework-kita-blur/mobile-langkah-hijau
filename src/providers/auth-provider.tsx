@@ -10,7 +10,7 @@ import {
 } from 'react';
 
 import { stopTracking } from '@/features/tracking/background-task';
-import { clearTrackingConfig } from '@/features/tracking/db';
+import { clearTrackingConfig, loadTrackingConfig } from '@/features/tracking/db';
 import { setUnauthorizedHandler } from '@/lib/api';
 import { getStoredUser, getToken } from '@/lib/token-storage';
 import * as authService from '@/services/auth-service';
@@ -39,12 +39,37 @@ async function bootstrapUserData(userId: string): Promise<void> {
   ]);
 }
 
+async function ensureTrackingCleared(): Promise<void> {
+  try {
+    await clearTrackingConfig();
+  } catch {
+    try {
+      await clearTrackingConfig();
+    } catch {
+      // Tetap lanjutkan agar proses autentikasi tidak gagal.
+    }
+  }
+}
+
+async function clearStaleOtherUserTracking(userId: string): Promise<void> {
+  try {
+    const existingConfig = await loadTrackingConfig();
+    if (existingConfig && existingConfig.userId !== userId) {
+      await stopTracking();
+      await ensureTrackingCleared();
+    }
+  } catch {
+    // Jangan biarkan pemeriksaan konfigurasi lama menggagalkan masuk akun.
+  }
+}
+
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [isLoading, setIsLoading] = useState(true);
 
   const signIn = useCallback(async (email: string, password: string) => {
     const signedInUser = await authService.signIn(email, password);
+    await clearStaleOtherUserTracking(signedInUser.id);
     setUser(signedInUser);
     void bootstrapUserData(signedInUser.id);
   }, []);
@@ -52,6 +77,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const signUp = useCallback(
     async (fullName: string, email: string, password: string, npm: string, faculty: string) => {
       const signedInUser = await authService.signUp(fullName, email, password, npm, faculty);
+      await clearStaleOtherUserTracking(signedInUser.id);
       setUser(signedInUser);
       void bootstrapUserData(signedInUser.id);
     },
@@ -65,11 +91,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // Jangan biarkan penghentian tracking menggagalkan logout.
     }
 
-    try {
-      await clearTrackingConfig();
-    } catch {
-      // Tetap lanjutkan logout bila konfigurasi pelacakan gagal dibersihkan.
-    }
+    await ensureTrackingCleared();
 
     try {
       await authService.signOut();

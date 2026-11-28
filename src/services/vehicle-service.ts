@@ -2,6 +2,7 @@ import { syncTrackingConfigWithActiveVehicle } from '@/features/tracking/backgro
 import { getCachedVehicles, saveVehiclesCache } from '@/features/tracking/db';
 import { calculateEmissionMultiplier } from '@/features/tracking/emission';
 import { apiRequest } from '@/lib/api';
+import { getStoredUser } from '@/lib/token-storage';
 import type { FuelType, Vehicle, VehicleInput, VehicleType } from '@/types/vehicle';
 
 type BackendVehicle = {
@@ -49,6 +50,7 @@ function mapBackendVehicle(row: BackendVehicle): Vehicle {
 
 async function persistVehiclesAndSyncTracking(userId: string, vehicles: Vehicle[]): Promise<void> {
   await saveVehiclesCache(userId, vehicles);
+  if ((await getStoredUser())?.id !== userId) return;
   const active = vehicles.find((vehicle) => vehicle.isActive) ?? null;
   await syncTrackingConfigWithActiveVehicle(userId, active);
 }

@@ -1,6 +1,6 @@
 import * as Location from 'expo-location';
 import * as TaskManager from 'expo-task-manager';
-import { Platform } from 'react-native';
+import { PermissionsAndroid, Platform } from 'react-native';
 
 import { getStoredUser } from '@/lib/token-storage';
 import { getActiveGeofencePolygons } from '@/services/geofence-service';
@@ -8,26 +8,44 @@ import { autoSyncPendingTrips } from '@/services/sync-service';
 import type { Vehicle } from '@/types/vehicle';
 
 import {
+  clearLastTrackPoint,
   clearSession,
   clearTrackingConfig,
   getActiveCachedVehicle,
+  isTrackingPaused,
+  loadLastTrackPoint,
   loadSession,
   loadTrackingConfig,
+  loadTrackingDiagnostics,
+  saveLastTrackPoint,
   saveSession,
   saveTrackingConfig,
+  saveTrackingDiagnostics,
   saveTrip,
+  setTrackingPaused,
+  type TrackingDiagnostics,
 } from './db';
 import { emissionFactor } from './emission';
+import { haversineKm } from './geo';
 import {
   checkExpiry,
+  finalizeSessionNow,
+  GAP_RESET_MS,
+  isUsablePoint,
+  MAX_DERIVED_SPEED_MPS,
+  MIN_FALLBACK_DISTANCE_M,
+  MIN_FALLBACK_ELAPSED_S,
   processPoint,
+  type FinishedTrip,
   type SessionConfig,
   type TrackPoint,
 } from './session-engine';
 
 export const LOCATION_TASK_NAME = 'langkahhijau-location-task';
+export const TRACKING_OPTIONS_VERSION = 2;
 
 const sessionLocks = new Map<string, Promise<void>>();
+const ensureLocks = new Map<string, Promise<boolean>>();
 
 /** Menserialisasi pembaruan sesi pelacakan per pengguna agar tidak saling menimpa. */
 async function withSessionLock<T>(userId: string, fn: () => Promise<T>): Promise<T> {
@@ -83,7 +101,48 @@ export async function syncTrackingConfigWithActiveVehicle(
       vehicleId: vehicle.id,
       vehicleType: vehicle.type,
       emissionFactor: emissionFactor(vehicle),
+      optionsVersion: config?.optionsVersion ?? TRACKING_OPTIONS_VERSION,
     });
+  }
+}
+
+function computeDiagnosticSpeedKmh(
+  point: TrackPoint,
+  lastPoint: TrackPoint | null,
+): number | null {
+  if (point.speedMps !== null && Number.isFinite(point.speedMps) && point.speedMps > 0) {
+    return point.speedMps * 3.6;
+  }
+  if (!lastPoint || !isUsablePoint(point) || !isUsablePoint(lastPoint)) return null;
+
+  const elapsedSeconds = (point.timestamp - lastPoint.timestamp) / 1000;
+  if (elapsedSeconds < MIN_FALLBACK_ELAPSED_S || elapsedSeconds > GAP_RESET_MS / 1000) {
+    return null;
+  }
+
+  const distanceM =
+    haversineKm({ lat: lastPoint.lat, lng: lastPoint.lng }, { lat: point.lat, lng: point.lng }) *
+    1000;
+  const minDisplacementM = Math.max(
+    MIN_FALLBACK_DISTANCE_M,
+    (point.accuracy ?? 0) + (lastPoint.accuracy ?? 0),
+  );
+  if (distanceM < minDisplacementM) return 0;
+
+  const derivedSpeed = distanceM / elapsedSeconds;
+  if (!Number.isFinite(derivedSpeed) || derivedSpeed > MAX_DERIVED_SPEED_MPS) {
+    return null;
+  }
+  return derivedSpeed * 3.6;
+}
+
+async function recordTrackingError(userId: string, err: unknown): Promise<void> {
+  const message = err instanceof Error ? err.message : String(err);
+  try {
+    const prev = await loadTrackingDiagnostics(userId);
+    await saveTrackingDiagnostics(userId, { ...prev, lastError: message });
+  } catch {
+    // Diagnostics write failure must never throw.
   }
 }
 
@@ -92,7 +151,19 @@ if (Platform.OS !== 'web') {
   TaskManager.defineTask<{ locations: Location.LocationObject[] }>(
     LOCATION_TASK_NAME,
     async ({ data, error }) => {
-      if (error || !data?.locations?.length) return;
+      let activeUserId: string | null = null;
+      if (error) {
+        try {
+          const config = await loadTrackingConfig();
+          if (config) {
+            await recordTrackingError(config.userId, error.message ?? error);
+          }
+        } catch {
+          // Task latar belakang tidak boleh melempar error.
+        }
+        return;
+      }
+      if (!data?.locations?.length) return;
 
       try {
         const [initialConfig, polygons] = await Promise.all([
@@ -100,6 +171,7 @@ if (Platform.OS !== 'web') {
           getActiveGeofencePolygons(),
         ]);
         if (!initialConfig) return;
+        activeUserId = initialConfig.userId;
 
         const finishedUserId = await withSessionLock(initialConfig.userId, async () => {
           const config = await loadTrackingConfig();
@@ -113,6 +185,8 @@ if (Platform.OS !== 'web') {
           };
 
           let state = await loadSession(config.userId);
+          let lastPoint = await loadLastTrackPoint(config.userId);
+          let diag = await loadTrackingDiagnostics(config.userId);
           let tripSaved = false;
 
           for (const location of data.locations) {
@@ -125,7 +199,21 @@ if (Platform.OS !== 'web') {
             };
 
             // Pakai waktu titik agar batch tertunda tidak langsung kedaluwarsa.
-            const result = processPoint(state, point, point.timestamp, sessionConfig);
+            const result = processPoint(state, point, point.timestamp, sessionConfig, lastPoint);
+            const lastSpeedKmh = computeDiagnosticSpeedKmh(point, lastPoint);
+
+            diag = {
+              lastLocationAt: point.timestamp,
+              lastSpeedKmh,
+              lastAccuracyM: point.accuracy,
+              pointsReceived: diag.pointsReceived + 1,
+              lastError: null,
+            };
+
+            if (isUsablePoint(point) && (!lastPoint || point.timestamp >= lastPoint.timestamp)) {
+              lastPoint = point;
+            }
+
             state = result.state;
             if (result.finished) {
               await saveTrip(result.finished);
@@ -138,6 +226,10 @@ if (Platform.OS !== 'web') {
           } else {
             await clearSession(config.userId);
           }
+          if (lastPoint) {
+            await saveLastTrackPoint(config.userId, lastPoint);
+          }
+          await saveTrackingDiagnostics(config.userId, diag);
 
           return tripSaved ? config.userId : null;
         });
@@ -145,8 +237,10 @@ if (Platform.OS !== 'web') {
         if (finishedUserId && (await getStoredUser())?.id === finishedUserId) {
           void autoSyncPendingTrips(finishedUserId);
         }
-      } catch {
-        // Task latar belakang tidak boleh melempar error.
+      } catch (err) {
+        if (activeUserId) {
+          await recordTrackingError(activeUserId, err);
+        }
       }
     },
   );
@@ -163,19 +257,34 @@ export async function startTracking(userId: string): Promise<void> {
     throw new Error('Izin lokasi latar belakang belum diberikan.');
   }
 
+  if (
+    Platform.OS === 'android' &&
+    typeof Platform.Version === 'number' &&
+    Platform.Version >= 33
+  ) {
+    try {
+      await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.POST_NOTIFICATIONS);
+    } catch {
+      // Non-fatal if user denies or OS throws; foreground service notification still attempts start.
+    }
+  }
+
   const vehicle = await resolveActiveVehicle(userId);
+  await setTrackingPaused(userId, false);
   await saveTrackingConfig({
     userId,
     vehicleId: vehicle.id,
     vehicleType: vehicle.type,
     emissionFactor: emissionFactor(vehicle),
+    optionsVersion: TRACKING_OPTIONS_VERSION,
   });
 
   await Location.startLocationUpdatesAsync(LOCATION_TASK_NAME, {
-    accuracy: Location.Accuracy.Balanced,
-    // Hemat baterai: kirim saat bergerak ~50 m atau tiap 30 detik.
-    distanceInterval: 50,
-    timeInterval: 30_000,
+    accuracy: Location.Accuracy.High,
+    distanceInterval: 20,
+    timeInterval: 10_000,
+    deferredUpdatesInterval: 0,
+    deferredUpdatesDistance: 0,
     pausesUpdatesAutomatically: false,
     foregroundService: {
       notificationTitle: 'Langkah Hijau merekam perjalanan',
@@ -193,6 +302,76 @@ export async function stopTracking(): Promise<void> {
   } catch {
     // Penghentian tracking tidak boleh menggagalkan logout.
   }
+}
+
+export async function pauseTracking(userId: string): Promise<void> {
+  await setTrackingPaused(userId, true);
+  await stopTracking();
+  await clearTrackingConfig();
+}
+
+async function runEnsureTracking(userId: string): Promise<boolean> {
+  try {
+    if (Platform.OS === 'web') return false;
+    if ((await getStoredUser())?.id !== userId) return false;
+    if (await isTrackingPaused(userId)) return false;
+
+    const [foreground, background] = await Promise.all([
+      Location.getForegroundPermissionsAsync(),
+      Location.getBackgroundPermissionsAsync(),
+    ]);
+    if (foreground.status !== 'granted' || background.status !== 'granted') {
+      return false;
+    }
+
+    const vehicle = await getActiveCachedVehicle(userId);
+    if (!vehicle) return false;
+
+    const [active, config] = await Promise.all([isTrackingActive(), loadTrackingConfig()]);
+    const nextFactor = emissionFactor(vehicle);
+
+    if (
+      !active ||
+      !config ||
+      config.userId !== userId ||
+      config.optionsVersion !== TRACKING_OPTIONS_VERSION
+    ) {
+      await startTracking(userId);
+      return true;
+    }
+
+    if (
+      config.vehicleId !== vehicle.id ||
+      config.vehicleType !== vehicle.type ||
+      config.emissionFactor !== nextFactor
+    ) {
+      await saveTrackingConfig({
+        userId,
+        vehicleId: vehicle.id,
+        vehicleType: vehicle.type,
+        emissionFactor: nextFactor,
+        optionsVersion: TRACKING_OPTIONS_VERSION,
+      });
+    }
+
+    return true;
+  } catch (err) {
+    await recordTrackingError(userId, err);
+    return false;
+  }
+}
+
+export function ensureTrackingRunning(userId: string): Promise<boolean> {
+  const existing = ensureLocks.get(userId);
+  if (existing) return existing;
+
+  const promise = runEnsureTracking(userId).finally(() => {
+    if (ensureLocks.get(userId) === promise) {
+      ensureLocks.delete(userId);
+    }
+  });
+  ensureLocks.set(userId, promise);
+  return promise;
 }
 
 export async function isTrackingActive(): Promise<boolean> {
@@ -221,6 +400,7 @@ export async function expireStaleSession(now = Date.now()) {
 
     if (result.finished) await saveTrip(result.finished);
     await clearSession(config.userId);
+    await clearLastTrackPoint(config.userId);
     return result.finished ?? null;
   });
 
@@ -228,4 +408,30 @@ export async function expireStaleSession(now = Date.now()) {
     void autoSyncPendingTrips(initialConfig.userId);
   }
   return finished;
+}
+
+export async function finalizeActiveSessionNow(
+  userId: string,
+): Promise<{ finished: FinishedTrip | null; discardedShort: boolean }> {
+  const outcome = await withSessionLock(userId, async () => {
+    const state = await loadSession(userId);
+    if (!state) return { finished: null, discardedShort: false };
+
+    const result = finalizeSessionNow(state);
+    if (result.finished) {
+      await saveTrip(result.finished);
+    }
+    await clearSession(userId);
+    await clearLastTrackPoint(userId);
+    return { finished: result.finished ?? null, discardedShort: !result.finished };
+  });
+
+  if (outcome.finished && (await getStoredUser())?.id === userId) {
+    void autoSyncPendingTrips(userId);
+  }
+  return outcome;
+}
+
+export async function getTrackingDiagnostics(userId: string): Promise<TrackingDiagnostics> {
+  return loadTrackingDiagnostics(userId);
 }

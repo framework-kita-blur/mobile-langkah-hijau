@@ -9,6 +9,7 @@ import { calculateEmissionMultiplier } from './emission';
 import type { GeoPoint } from './geo';
 import {
   checkExpiry,
+  finalizeSessionNow,
   GAP_RESET_MS,
   processPoint,
   SESSION_END_MS,
@@ -307,6 +308,115 @@ check('FR-011: calculateEmissionMultiplier positif dan konsisten antar tipe, cc,
       }
     }
   }
+});
+
+check('Android speedMps=0 fallback memulai sesi dari previousPoint dengan label & jarak benar', () => {
+  const prev = point(0, 1_000, 0);
+  const curr = point(0.02, 201_000, 0);
+
+  const step1 = processPoint(null, prev, prev.timestamp, baseConfig, null);
+  assert(step1.state === null, 'titik pertama speed 0 tanpa anchor tidak boleh memulai sesi');
+
+  const step2 = processPoint(step1.state, curr, curr.timestamp, baseConfig, prev);
+  assert(step2.state !== null, 'sesi harus dimulai dari previousPoint -> curr');
+  assert(step2.state.startedAt === prev.timestamp, 'startedAt harus timestamp previousPoint');
+  assert(step2.state.startLng === prev.lng, 'startLng harus previousPoint.lng');
+  assert(step2.state.distanceKm > 2.0, 'jarak antar previousPoint dan curr harus dihitung');
+
+  const finalized = finalizeSessionNow(step2.state);
+  assert(finalized.finished?.label === 'Unpad', 'label harus Unpad karena start di dalam kampus');
+
+  const outsideConfig: SessionConfig = { ...baseConfig, polygon: away };
+  const outsidePrev = point(-0.02, 1_000, 0);
+  const outsideCurr = point(-0.04, 201_000, 0);
+  const outsideStep = processPoint(null, outsideCurr, outsideCurr.timestamp, outsideConfig, outsidePrev);
+  const outsideDone = finalizeSessionNow(outsideStep.state);
+  assert(outsideDone.finished?.label === 'Pribadi', 'label harus Pribadi saat kedua titik di luar');
+});
+
+check('Android speedMps=0 memperpanjang sesi yang sudah aktif saat bergerak', () => {
+  const first = point(0, 1_000, 40 / 3.6);
+  const second = point(0.002, 21_000, 0);
+
+  const step1 = processPoint(null, first, first.timestamp, baseConfig);
+  const step2 = processPoint(step1.state, second, second.timestamp, baseConfig, first);
+
+  assert(step2.state !== null, 'sesi tetap aktif');
+  assert(step2.state.lastMovingAt === second.timestamp, 'lastMovingAt harus diperbarui');
+  assert(step2.state.distanceKm > 0.2, 'jarak harus bertambah');
+});
+
+check('jitter GPS dengan speedMps=0 (< 25 m atau < 3 detik) tidak memulai atau memperpanjang sesi', () => {
+  const anchor = point(0, 1_000, 0);
+  // Jarak ~11 m (< 25 m) dalam 10 detik
+  const smallMove = point(0.0001, 11_000, 0);
+  const jitterStart = processPoint(null, smallMove, smallMove.timestamp, baseConfig, anchor);
+  assert(jitterStart.state === null, 'perpindahan < 25 m tidak boleh memulai sesi');
+
+  // Jarak ~222 m dalam 2 detik (< 3 detik)
+  const tooFastDelta = point(0.002, 3_000, 0);
+  const shortElapsedStart = processPoint(
+    null,
+    tooFastDelta,
+    tooFastDelta.timestamp,
+    baseConfig,
+    anchor,
+  );
+  assert(shortElapsedStart.state === null, 'selang waktu < 3 detik harus ditolak');
+
+  // Jitter saat sesi sudah aktif
+  const activeStart = processPoint(null, point(0, 1_000, 40 / 3.6), 1_000, baseConfig);
+  const jitterExtend = processPoint(
+    activeStart.state,
+    smallMove,
+    smallMove.timestamp,
+    baseConfig,
+    anchor,
+  );
+  assert(
+    jitterExtend.state?.lastMovingAt === 1_000,
+    'jitter < 25 m tidak boleh memperpanjang sesi aktif',
+  );
+});
+
+check('lonjakan teleportasi (> 60 m/s) dengan speedMps=0 ditolak', () => {
+  const anchor = point(0, 1_000, 0);
+  // 0.01 deg lng ~= 1113 m dalam 10 detik = 111.3 m/s (> 60 m/s)
+  const teleport = point(0.01, 11_000, 0);
+
+  const startRes = processPoint(null, teleport, teleport.timestamp, baseConfig, anchor);
+  assert(startRes.state === null, 'teleportasi tidak boleh memulai sesi');
+
+  const activeStart = processPoint(null, point(0, 1_000, 40 / 3.6), 1_000, baseConfig);
+  const extendRes = processPoint(
+    activeStart.state,
+    teleport,
+    teleport.timestamp,
+    baseConfig,
+    anchor,
+  );
+  assert(
+    extendRes.state?.lastMovingAt === 1_000 && extendRes.state?.distanceKm === 0,
+    'teleportasi tidak boleh memperpanjang sesi aktif',
+  );
+});
+
+check('finalizeSessionNow mengembalikan trip jika >= 0,1 km dan undefined jika < 0,1 km', () => {
+  assert(finalizeSessionNow(null).finished === undefined, 'state null menghasilkan undefined');
+
+  const p1 = point(0, 1_000);
+  const p2Long = point(0.002, 21_000);
+  const s1 = processPoint(null, p1, p1.timestamp, baseConfig);
+  const s2Long = processPoint(s1.state, p2Long, p2Long.timestamp, baseConfig);
+  const doneLong = finalizeSessionNow(s2Long.state);
+  assert(doneLong.state === null, 'state harus null setelah finalizeSessionNow');
+  assert(doneLong.finished !== undefined && doneLong.finished.distanceKm >= 0.1, 'trip valid harus selesai');
+
+  const p2Short = point(0.0002, 21_000);
+  const s2Short = processPoint(s1.state, p2Short, p2Short.timestamp, baseConfig);
+  const doneShort = finalizeSessionNow(s2Short.state);
+  assert(doneShort.state === null, 'state harus null setelah finalizeSessionNow');
+  assert(doneShort.finished === undefined, 'trip < 0,1 km harus dibuang');
 });
 
 console.log(`\n${passed} pemeriksaan lulus.`);

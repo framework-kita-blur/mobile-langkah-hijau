@@ -6,7 +6,7 @@ import type { FuelType, Vehicle, VehicleType } from '@/types/vehicle';
 
 import type { CachedGeofence } from './campus-geofence';
 import type { GeoPoint } from './geo';
-import type { FinishedTrip, SessionState } from './session-engine';
+import type { FinishedTrip, SessionState, TrackPoint } from './session-engine';
 
 const DB_NAME = 'langkahhijau.db';
 const SCHEMA_VERSION = 2;
@@ -33,6 +33,23 @@ export type TrackingConfig = {
   vehicleId: string;
   vehicleType: VehicleType;
   emissionFactor: number;
+  optionsVersion?: number;
+};
+
+export type TrackingDiagnostics = {
+  lastLocationAt: number | null;
+  lastSpeedKmh: number | null;
+  lastAccuracyM: number | null;
+  pointsReceived: number;
+  lastError: string | null;
+};
+
+export const EMPTY_TRACKING_DIAGNOSTICS: TrackingDiagnostics = {
+  lastLocationAt: null,
+  lastSpeedKmh: null,
+  lastAccuracyM: null,
+  pointsReceived: 0,
+  lastError: null,
 };
 
 type VehicleRow = {
@@ -286,32 +303,135 @@ export async function clearSession(userId: string): Promise<void> {
   await db.runAsync('DELETE FROM active_session WHERE user_id = ?', userId);
 }
 
-export async function saveTrackingConfig(config: TrackingConfig): Promise<void> {
+async function getMeta(key: string): Promise<string | null> {
+  const db = await getDb();
+  const row = await db.getFirstAsync<{ value: string }>(
+    'SELECT value FROM tracking_meta WHERE key = ?',
+    key,
+  );
+  return row?.value ?? null;
+}
+
+async function setMeta(key: string, value: string): Promise<void> {
   const db = await getDb();
   await db.runAsync(
-    `INSERT INTO tracking_meta (key, value) VALUES ('tracking', ?)
+    `INSERT INTO tracking_meta (key, value) VALUES (?, ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-    JSON.stringify(config),
+    [key, value],
   );
 }
 
-export async function loadTrackingConfig(): Promise<TrackingConfig | null> {
+async function deleteMeta(key: string): Promise<void> {
   const db = await getDb();
-  const row = await db.getFirstAsync<{ value: string }>(
-    "SELECT value FROM tracking_meta WHERE key = 'tracking'",
-  );
-  if (!row) return null;
+  await db.runAsync('DELETE FROM tracking_meta WHERE key = ?', key);
+}
+
+export async function saveTrackingConfig(config: TrackingConfig): Promise<void> {
+  await setMeta('tracking', JSON.stringify(config));
+}
+
+export async function loadTrackingConfig(): Promise<TrackingConfig | null> {
+  const raw = await getMeta('tracking');
+  if (!raw) return null;
 
   try {
-    return JSON.parse(row.value) as TrackingConfig;
+    return JSON.parse(raw) as TrackingConfig;
   } catch {
     return null;
   }
 }
 
 export async function clearTrackingConfig(): Promise<void> {
-  const db = await getDb();
-  await db.runAsync("DELETE FROM tracking_meta WHERE key = 'tracking'");
+  await deleteMeta('tracking');
+}
+
+function isFiniteOrNull(value: unknown): value is number | null {
+  return value === null || (typeof value === 'number' && Number.isFinite(value));
+}
+
+export async function loadLastTrackPoint(userId: string): Promise<TrackPoint | null> {
+  const raw = await getMeta(`last_point:${userId}`);
+  if (!raw) return null;
+
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return null;
+    }
+    const candidate = parsed as Record<string, unknown>;
+    if (
+      typeof candidate.lat !== 'number' ||
+      !Number.isFinite(candidate.lat) ||
+      typeof candidate.lng !== 'number' ||
+      !Number.isFinite(candidate.lng) ||
+      typeof candidate.timestamp !== 'number' ||
+      !Number.isFinite(candidate.timestamp) ||
+      !isFiniteOrNull(candidate.speedMps) ||
+      !isFiniteOrNull(candidate.accuracy)
+    ) {
+      return null;
+    }
+    return {
+      lat: candidate.lat,
+      lng: candidate.lng,
+      speedMps: candidate.speedMps,
+      accuracy: candidate.accuracy,
+      timestamp: candidate.timestamp,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveLastTrackPoint(userId: string, point: TrackPoint): Promise<void> {
+  await setMeta(`last_point:${userId}`, JSON.stringify(point));
+}
+
+export async function clearLastTrackPoint(userId: string): Promise<void> {
+  await deleteMeta(`last_point:${userId}`);
+}
+
+export async function loadTrackingDiagnostics(userId: string): Promise<TrackingDiagnostics> {
+  const raw = await getMeta(`diagnostics:${userId}`);
+  if (!raw) return { ...EMPTY_TRACKING_DIAGNOSTICS };
+
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return { ...EMPTY_TRACKING_DIAGNOSTICS };
+    }
+    const candidate = parsed as Record<string, unknown>;
+    return {
+      lastLocationAt: isFiniteOrNull(candidate.lastLocationAt) ? candidate.lastLocationAt : null,
+      lastSpeedKmh: isFiniteOrNull(candidate.lastSpeedKmh) ? candidate.lastSpeedKmh : null,
+      lastAccuracyM: isFiniteOrNull(candidate.lastAccuracyM) ? candidate.lastAccuracyM : null,
+      pointsReceived:
+        typeof candidate.pointsReceived === 'number' &&
+        Number.isFinite(candidate.pointsReceived) &&
+        candidate.pointsReceived >= 0
+          ? candidate.pointsReceived
+          : 0,
+      lastError: typeof candidate.lastError === 'string' ? candidate.lastError : null,
+    };
+  } catch {
+    return { ...EMPTY_TRACKING_DIAGNOSTICS };
+  }
+}
+
+export async function saveTrackingDiagnostics(
+  userId: string,
+  diagnostics: TrackingDiagnostics,
+): Promise<void> {
+  await setMeta(`diagnostics:${userId}`, JSON.stringify(diagnostics));
+}
+
+export async function isTrackingPaused(userId: string): Promise<boolean> {
+  const raw = await getMeta(`paused:${userId}`);
+  return raw === '1' || raw === 'true';
+}
+
+export async function setTrackingPaused(userId: string, paused: boolean): Promise<void> {
+  await setMeta(`paused:${userId}`, paused ? '1' : '0');
 }
 
 function parseVehicleType(value: string): VehicleType {

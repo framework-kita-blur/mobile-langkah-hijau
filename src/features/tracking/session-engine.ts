@@ -9,6 +9,12 @@ export const GAP_RESET_MS = 5 * 60 * 1000;
 export const SESSION_END_MS = 2 * 60 * 60 * 1000;
 /** Perjalanan di bawah 100 meter dianggap bukan perjalanan sungguhan. */
 export const MIN_TRIP_DISTANCE_KM = 0.1;
+/** Guard teleportasi: kecepatan turunan di atas 60 m/s (216 km/jam) ditolak. */
+export const MAX_DERIVED_SPEED_MPS = 60;
+/** Jeda minimum antar titik untuk menghitung kecepatan fallback (detik). */
+export const MIN_FALLBACK_ELAPSED_S = 3;
+/** Perpindahan minimum agar tidak dianggap noise/jitter GPS (meter). */
+export const MIN_FALLBACK_DISTANCE_M = 25;
 
 export type TrackPoint = {
   lat: number;
@@ -64,26 +70,61 @@ export type ProcessResult = {
   finished?: FinishedTrip;
 };
 
-function isUsablePoint(point: TrackPoint): boolean {
+export function isUsablePoint(point: TrackPoint): boolean {
   if (!Number.isFinite(point.lat) || !Number.isFinite(point.lng)) return false;
   if (!Number.isFinite(point.timestamp)) return false;
   return point.accuracy === null || point.accuracy <= MAX_ACCURACY_M;
 }
 
-function resolveSpeed(state: SessionState | null, point: TrackPoint): number | null {
-  if (point.speedMps !== null && Number.isFinite(point.speedMps) && point.speedMps >= 0) {
+function hasReportedSpeed(point: TrackPoint): boolean {
+  return point.speedMps !== null && Number.isFinite(point.speedMps) && point.speedMps > 0;
+}
+
+function resolveSpeed(
+  state: SessionState | null,
+  point: TrackPoint,
+  previousPoint?: TrackPoint | null,
+): number | null {
+  if (hasReportedSpeed(point)) {
     return point.speedMps;
   }
-  if (!state) return null;
 
-  const elapsedSeconds = (point.timestamp - state.lastMovingAt) / 1000;
-  if (elapsedSeconds <= 0) return null;
+  const ref = state
+    ? {
+        lat: state.lastLat,
+        lng: state.lastLng,
+        timestamp: state.lastMovingAt,
+        accuracy: null as number | null,
+      }
+    : previousPoint && isUsablePoint(previousPoint)
+      ? {
+          lat: previousPoint.lat,
+          lng: previousPoint.lng,
+          timestamp: previousPoint.timestamp,
+          accuracy: previousPoint.accuracy,
+        }
+      : null;
 
-  const distanceM = haversineKm(
-    { lat: state.lastLat, lng: state.lastLng },
-    { lat: point.lat, lng: point.lng },
-  ) * 1000;
-  return distanceM / elapsedSeconds;
+  if (!ref) return null;
+
+  const elapsedSeconds = (point.timestamp - ref.timestamp) / 1000;
+  if (elapsedSeconds < MIN_FALLBACK_ELAPSED_S || elapsedSeconds > GAP_RESET_MS / 1000) {
+    return null;
+  }
+
+  const distanceM =
+    haversineKm({ lat: ref.lat, lng: ref.lng }, { lat: point.lat, lng: point.lng }) * 1000;
+  const minDisplacementM = Math.max(
+    MIN_FALLBACK_DISTANCE_M,
+    (point.accuracy ?? 0) + (ref.accuracy ?? 0),
+  );
+  if (distanceM < minDisplacementM) return 0;
+
+  const derivedSpeed = distanceM / elapsedSeconds;
+  if (!Number.isFinite(derivedSpeed) || derivedSpeed > MAX_DERIVED_SPEED_MPS) {
+    return null;
+  }
+  return derivedSpeed;
 }
 
 function finalize(state: SessionState): FinishedTrip | undefined {
@@ -118,16 +159,50 @@ function applyPoint(
   state: SessionState | null,
   point: TrackPoint,
   config: SessionConfig,
+  previousPoint?: TrackPoint | null,
 ): SessionState | null {
   if (!isUsablePoint(point)) return state;
   if (state && point.timestamp < state.lastMovingAt) return state;
 
-  const speed = resolveSpeed(state, point);
+  const speed = resolveSpeed(state, point, previousPoint);
   if (speed === null || speed < MIN_MOVING_SPEED_MPS) return state;
 
   const polygons = resolvePolygons(config);
 
   if (!state) {
+    const derivedFromPrevious =
+      !hasReportedSpeed(point) &&
+      !!previousPoint &&
+      isUsablePoint(previousPoint) &&
+      point.timestamp - previousPoint.timestamp > 0 &&
+      point.timestamp - previousPoint.timestamp <= GAP_RESET_MS;
+
+    if (derivedFromPrevious && previousPoint) {
+      const startInsideCampus = pointInAnyPolygon(
+        { lat: previousPoint.lat, lng: previousPoint.lng },
+        polygons,
+      );
+      const lastInsideCampus = pointInAnyPolygon({ lat: point.lat, lng: point.lng }, polygons);
+      return {
+        userId: config.userId,
+        vehicleId: config.vehicleId,
+        emissionFactor: config.emissionFactor,
+        startedAt: previousPoint.timestamp,
+        startLat: previousPoint.lat,
+        startLng: previousPoint.lng,
+        lastMovingAt: point.timestamp,
+        lastLat: point.lat,
+        lastLng: point.lng,
+        distanceKm: haversineKm(
+          { lat: previousPoint.lat, lng: previousPoint.lng },
+          { lat: point.lat, lng: point.lng },
+        ),
+        startInsideCampus,
+        lastInsideCampus,
+        insideCampus: startInsideCampus || lastInsideCampus,
+      };
+    }
+
     const startInside = pointInAnyPolygon({ lat: point.lat, lng: point.lng }, polygons);
     return {
       userId: config.userId,
@@ -184,9 +259,10 @@ export function processPoint(
   point: TrackPoint,
   now: number,
   config: SessionConfig,
+  previousPoint?: TrackPoint | null,
 ): ProcessResult {
   const expired = closeIfExpired(state, now);
-  const nextState = applyPoint(expired.state, point, config);
+  const nextState = applyPoint(expired.state, point, config, previousPoint);
 
   return {
     state: nextState,
@@ -197,4 +273,10 @@ export function processPoint(
 /** Menutup sesi tanpa titik baru (dipanggil saat app dibuka/foreground). */
 export function checkExpiry(state: SessionState | null, now: number): ProcessResult {
   return closeIfExpired(state, now);
+}
+
+/** Menutup sesi aktif secara manual saat ini juga. */
+export function finalizeSessionNow(state: SessionState | null): ProcessResult {
+  if (!state) return { state: null };
+  return { state: null, finished: finalize(state) };
 }

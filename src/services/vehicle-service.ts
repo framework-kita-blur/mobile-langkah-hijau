@@ -1,4 +1,7 @@
-import { syncTrackingConfigWithActiveVehicle } from '@/features/tracking/background-task';
+import {
+  ensureTrackingRunning,
+  syncTrackingConfigWithActiveVehicle,
+} from '@/features/tracking/background-task';
 import { getCachedVehicles, saveVehiclesCache } from '@/features/tracking/db';
 import { calculateEmissionMultiplier } from '@/features/tracking/emission';
 import { apiRequest } from '@/lib/api';
@@ -53,6 +56,9 @@ async function persistVehiclesAndSyncTracking(userId: string, vehicles: Vehicle[
   if ((await getStoredUser())?.id !== userId) return;
   const active = vehicles.find((vehicle) => vehicle.isActive) ?? null;
   await syncTrackingConfigWithActiveVehicle(userId, active);
+  if (active !== null) {
+    await ensureTrackingRunning(userId).catch(() => false);
+  }
 }
 
 export async function fetchVehicles(userId: string): Promise<Vehicle[]> {

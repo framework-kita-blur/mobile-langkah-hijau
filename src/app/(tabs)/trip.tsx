@@ -7,7 +7,9 @@ import { Button } from '@/components/button';
 import { Card } from '@/components/card';
 import { TabScreen } from '@/components/tab-screen';
 import { brand } from '@/constants/brand';
-import { getTrips as getLocalTrips, type StoredTrip } from '@/features/tracking/db';
+import { finalizeActiveSessionNow } from '@/features/tracking/background-task';
+import { getTrips as getLocalTrips, loadSession, type StoredTrip } from '@/features/tracking/db';
+import type { SessionState } from '@/features/tracking/session-engine';
 import { ApiError } from '@/lib/api';
 import { formatDateLabel, formatDecimal, localDateKey } from '@/lib/format';
 import { useAuth } from '@/providers/auth-provider';
@@ -49,11 +51,13 @@ export default function TripScreen() {
   const { user } = useAuth();
   const [trips, setTrips] = useState<Trip[]>([]);
   const [pendingIds, setPendingIds] = useState<Set<string>>(() => new Set());
+  const [activeSession, setActiveSession] = useState<SessionState | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [finalizing, setFinalizing] = useState(false);
   const requestId = useRef(0);
   const hasLoadedOnce = useRef(false);
 
@@ -64,12 +68,15 @@ export default function TripScreen() {
       setError(null);
       setNotice(null);
 
-      const [localResult, serverResult] = await Promise.allSettled([
+      const [localResult, serverResult, sessionResult] = await Promise.allSettled([
         user ? getLocalTrips(user.id) : Promise.resolve([] as StoredTrip[]),
         getTrips(),
+        user ? loadSession(user.id) : Promise.resolve(null),
       ]);
 
       if (currentRequest !== requestId.current) return;
+
+      setActiveSession(sessionResult.status === 'fulfilled' ? sessionResult.value : null);
 
       const localRows = localResult.status === 'fulfilled' ? localResult.value : [];
       const nextPendingIds = new Set(
@@ -159,6 +166,36 @@ export default function TripScreen() {
     }
   };
 
+  const onFinalizeSession = async () => {
+    if (!user || finalizing) return;
+
+    setFinalizing(true);
+    try {
+      const { finished, discardedShort } = await finalizeActiveSessionNow(user.id);
+      if (finished) {
+        Alert.alert(
+          'Perjalanan tersimpan',
+          `Jarak ${formatDecimal(finished.distanceKm)} km • Emisi ${formatDecimal(
+            finished.emissionKg,
+          )} kg CO2 • Label ${finished.label}`,
+        );
+      } else if (discardedShort) {
+        Alert.alert(
+          'Sesi terlalu pendek',
+          'Sesi dengan jarak di bawah 0,1 km tidak disimpan ke riwayat perjalanan.',
+        );
+      }
+    } catch (reason) {
+      Alert.alert(
+        'Gagal menyelesaikan sesi',
+        errorMessage(reason, 'Terjadi kesalahan saat menyelesaikan sesi perjalanan.'),
+      );
+    } finally {
+      setFinalizing(false);
+      await load({ showSpinner: false });
+    }
+  };
+
   return (
     <TabScreen
       refreshControl={
@@ -183,6 +220,36 @@ export default function TripScreen() {
         <AppText size={12} color={brand.warning}>
           {notice}
         </AppText>
+      ) : null}
+
+      {activeSession ? (
+        <Card variant="tinted" style={styles.activeSessionCard}>
+          <AppText weight="semibold" size={14} color={brand.primaryDark}>
+            Perjalanan Sedang Dicatat
+          </AppText>
+          <View style={styles.activeSessionDetails}>
+            <AppText size={13} color={brand.text}>
+              Jarak sementara: {formatDecimal(activeSession.distanceKm)} km
+            </AppText>
+            <AppText size={13} color={brand.text}>
+              Estimasi emisi:{' '}
+              {formatDecimal(activeSession.distanceKm * activeSession.emissionFactor)} kg CO2
+            </AppText>
+            <AppText size={13} color={brand.text}>
+              Label sementara: {activeSession.insideCampus ? 'Unpad' : 'Pribadi'}
+            </AppText>
+            <AppText size={12} color={brand.grayDark}>
+              Otomatis tersimpan ke riwayat setelah 2 jam berhenti.
+            </AppText>
+          </View>
+          <Button
+            label="Selesaikan Sekarang"
+            height={38}
+            fontSize={13}
+            loading={finalizing}
+            onPress={() => void onFinalizeSession()}
+          />
+        </Card>
       ) : null}
 
       {loading ? (
@@ -258,6 +325,8 @@ export default function TripScreen() {
 const styles = StyleSheet.create({
   state: { alignItems: 'center', gap: 8, paddingVertical: 24 },
   stateCard: { padding: 16, gap: 12 },
+  activeSessionCard: { padding: 12, gap: 10 },
+  activeSessionDetails: { gap: 4 },
   center: { textAlign: 'center' },
   group: { padding: 12, gap: 12 },
   trip: {

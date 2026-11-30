@@ -4,6 +4,7 @@ import { useFocusEffect, useRouter } from 'expo-router';
 import { useCallback, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
   Platform,
   Pressable,
   RefreshControl,
@@ -17,10 +18,16 @@ import { Card } from '@/components/card';
 import { TabScreen } from '@/components/tab-screen';
 import { brand } from '@/constants/brand';
 import {
+  finalizeActiveSessionNow,
+  isTrackingActive,
+} from '@/features/tracking/background-task';
+import {
   getTrips as getLocalTrips,
+  loadSession,
   loadTrackingConfig,
   type StoredTrip,
 } from '@/features/tracking/db';
+import type { SessionState } from '@/features/tracking/session-engine';
 import { formatDateLabel, formatDecimal } from '@/lib/format';
 import { useAuth } from '@/providers/auth-provider';
 import {
@@ -61,6 +68,9 @@ export default function HomeScreen() {
   const [vehiclesLoaded, setVehiclesLoaded] = useState(false);
   const [pendingCount, setPendingCount] = useState(0);
   const [permissionRevoked, setPermissionRevoked] = useState(false);
+  const [trackingActive, setTrackingActive] = useState(false);
+  const [activeSession, setActiveSession] = useState<SessionState | null>(null);
+  const [finalizing, setFinalizing] = useState(false);
   const [offlineNotice, setOfflineNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -74,25 +84,34 @@ export default function HomeScreen() {
 
       const userId = user?.id ?? null;
 
-      const [summaryResult, serverTripsResult, localTripsResult, vehiclesResult, permissionResult] =
-        await Promise.allSettled([
-          getMonthlySummary(),
-          getTrips(),
-          userId ? getLocalTrips(userId) : Promise.resolve([] as StoredTrip[]),
-          userId
-            ? getVehiclesOfflineFirst(userId)
-            : Promise.resolve({
-                vehicles: [] as Vehicle[],
-                fromCache: false,
-                error: null as string | null,
-              }),
-          Promise.all([
-            loadTrackingConfig(),
-            Platform.OS === 'web'
-              ? Promise.resolve(null)
-              : Location.getBackgroundPermissionsAsync(),
-          ]),
-        ]);
+      const [
+        summaryResult,
+        serverTripsResult,
+        localTripsResult,
+        vehiclesResult,
+        permissionResult,
+        trackingResult,
+        sessionResult,
+      ] = await Promise.allSettled([
+        getMonthlySummary(),
+        getTrips(),
+        userId ? getLocalTrips(userId) : Promise.resolve([] as StoredTrip[]),
+        userId
+          ? getVehiclesOfflineFirst(userId)
+          : Promise.resolve({
+              vehicles: [] as Vehicle[],
+              fromCache: false,
+              error: null as string | null,
+            }),
+        Promise.all([
+          loadTrackingConfig(),
+          Platform.OS === 'web'
+            ? Promise.resolve(null)
+            : Location.getBackgroundPermissionsAsync(),
+        ]),
+        isTrackingActive(),
+        userId ? loadSession(userId) : Promise.resolve(null),
+      ]);
 
       if (currentRequest !== requestId.current) return;
 
@@ -143,6 +162,9 @@ export default function HomeScreen() {
         setPermissionRevoked(false);
       }
 
+      setTrackingActive(trackingResult.status === 'fulfilled' ? trackingResult.value : false);
+      setActiveSession(sessionResult.status === 'fulfilled' ? sessionResult.value : null);
+
       hasLoadedOnce.current = true;
       setLoading(false);
       setRefreshing(false);
@@ -163,6 +185,35 @@ export default function HomeScreen() {
     setRefreshing(true);
     void load({ showSpinner: false });
   }, [load]);
+
+  const onFinalizeSession = async () => {
+    if (!user || finalizing) return;
+    setFinalizing(true);
+    try {
+      const { finished, discardedShort } = await finalizeActiveSessionNow(user.id);
+      if (finished) {
+        Alert.alert(
+          'Perjalanan tersimpan',
+          `Jarak ${formatDecimal(finished.distanceKm)} km • Emisi ${formatDecimal(
+            finished.emissionKg,
+          )} kg CO2 • Label ${finished.label}`,
+        );
+      } else if (discardedShort) {
+        Alert.alert(
+          'Sesi terlalu pendek',
+          'Sesi dengan jarak di bawah 0,1 km tidak disimpan ke riwayat perjalanan.',
+        );
+      }
+    } catch (error) {
+      Alert.alert(
+        'Gagal menyelesaikan sesi',
+        error instanceof Error ? error.message : 'Terjadi kesalahan. Coba lagi.',
+      );
+    } finally {
+      setFinalizing(false);
+      await load({ showSpinner: false });
+    }
+  };
 
   const activeVehicle = vehicles.find((vehicle) => vehicle.isActive) ?? null;
   const hasNoVehicles = vehiclesLoaded && vehicles.length === 0;
@@ -238,6 +289,50 @@ export default function HomeScreen() {
                 variant="outline"
                 height={36}
                 onPress={() => router.push('/settings/permissions')}
+              />
+            </Card>
+          ) : null}
+
+          {activeVehicle && !permissionRevoked && !trackingActive && Platform.OS !== 'web' ? (
+            <Card variant="outlined" style={[styles.bannerCard, styles.warningCard]}>
+              <AppText size={13} color={brand.warning}>
+                Pelacakan perjalanan latar belakang belum aktif. Aktifkan di Izin Aplikasi agar
+                perjalananmu tercatat otomatis.
+              </AppText>
+              <Button
+                label="Atur Izin"
+                variant="outline"
+                height={36}
+                onPress={() => router.push('/settings/permissions')}
+              />
+            </Card>
+          ) : null}
+
+          {activeSession ? (
+            <Card variant="tinted" style={styles.bannerCard}>
+              <AppText weight="semibold" size={14} color={brand.primaryDark}>
+                Perjalanan Sedang Dicatat
+              </AppText>
+              <View style={styles.sessionDetails}>
+                <AppText size={13} color={brand.text}>
+                  Jarak sementara: {formatDecimal(activeSession.distanceKm)} km
+                </AppText>
+                <AppText size={13} color={brand.text}>
+                  Estimasi emisi:{' '}
+                  {formatDecimal(activeSession.distanceKm * activeSession.emissionFactor)} kg CO2
+                </AppText>
+                <AppText size={13} color={brand.text}>
+                  Label sementara: {activeSession.insideCampus ? 'Unpad' : 'Pribadi'}
+                </AppText>
+                <AppText size={12} color={brand.grayDark}>
+                  Otomatis tersimpan ke riwayat setelah 2 jam berhenti.
+                </AppText>
+              </View>
+              <Button
+                label="Selesaikan Sekarang"
+                height={38}
+                loading={finalizing}
+                onPress={() => void onFinalizeSession()}
               />
             </Card>
           ) : null}
@@ -340,6 +435,7 @@ const styles = StyleSheet.create({
   state: { alignItems: 'center', gap: 8, paddingVertical: 24 },
   bannerCard: { padding: 12, gap: 10 },
   warningCard: { borderColor: brand.warning },
+  sessionDetails: { gap: 4 },
   pendingCard: {
     flexDirection: 'row',
     alignItems: 'center',

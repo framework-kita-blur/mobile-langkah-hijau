@@ -12,7 +12,7 @@ import { useEffect } from 'react';
 import { AppState } from 'react-native';
 
 import { brand } from '@/constants/brand';
-import { expireStaleSession } from '@/features/tracking/background-task';
+import { ensureTrackingRunning, expireStaleSession } from '@/features/tracking/background-task';
 import { AuthProvider, useAuth } from '@/providers/auth-provider';
 import { autoSyncPendingTrips } from '@/services/sync-service';
 
@@ -41,23 +41,30 @@ function RootNavigator({ fontsReady }: { fontsReady: boolean }) {
   useEffect(() => {
     if (!user) return;
 
-    const runMaintenance = () => {
+    const runMaintenance = (shouldEnsureTracking: boolean) => {
       void (async () => {
         try {
           await expireStaleSession();
         } catch {
           // Jangan blokir sinkronisasi bila penutupan sesi usang gagal.
         }
+        if (shouldEnsureTracking) {
+          try {
+            await ensureTrackingRunning(user.id);
+          } catch {
+            // Jangan blokir pemeliharaan bila pemulihan pelacakan gagal.
+          }
+        }
         await autoSyncPendingTrips(user.id);
       })();
     };
 
-    runMaintenance();
+    runMaintenance(true);
     const subscription = AppState.addEventListener('change', (state) => {
-      if (state === 'active') runMaintenance();
+      if (state === 'active') runMaintenance(true);
     });
     const interval = setInterval(() => {
-      if (AppState.currentState === 'active') runMaintenance();
+      if (AppState.currentState === 'active') runMaintenance(false);
     }, FOREGROUND_SYNC_INTERVAL_MS);
 
     return () => {

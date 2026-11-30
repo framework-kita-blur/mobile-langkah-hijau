@@ -46,6 +46,8 @@ export const TRACKING_OPTIONS_VERSION = 2;
 
 const sessionLocks = new Map<string, Promise<void>>();
 const ensureLocks = new Map<string, Promise<boolean>>();
+const ensureRerunRequested = new Set<string>();
+let lifecycleTail: Promise<void> = Promise.resolve();
 
 /** Menserialisasi pembaruan sesi pelacakan per pengguna agar tidak saling menimpa. */
 async function withSessionLock<T>(userId: string, fn: () => Promise<T>): Promise<T> {
@@ -68,42 +70,131 @@ async function withSessionLock<T>(userId: string, fn: () => Promise<T>): Promise
   }
 }
 
-async function resolveActiveVehicle(userId: string): Promise<Vehicle> {
+/** Menserialisasi operasi lifecycle pelacakan agar tidak saling menimpa. */
+async function withLifecycleLock<T>(fn: () => Promise<T>): Promise<T> {
+  const previous = lifecycleTail;
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  lifecycleTail = previous.then(() => current);
+
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
+async function stopLocationUpdatesUnlocked(): Promise<void> {
+  try {
+    const started = await Location.hasStartedLocationUpdatesAsync(LOCATION_TASK_NAME);
+    if (started) await Location.stopLocationUpdatesAsync(LOCATION_TASK_NAME);
+  } catch {
+    // Penghentian tracking tidak boleh menggagalkan logout.
+  }
+}
+
+async function startTrackingUnlocked(
+  userId: string,
+  options: { clearPaused: boolean },
+): Promise<boolean> {
+  if ((await getStoredUser())?.id !== userId) {
+    if (options.clearPaused) {
+      throw new Error('Sesi pengguna tidak sesuai. Silakan masuk ulang.');
+    }
+    return false;
+  }
+
+  const foreground = await Location.getForegroundPermissionsAsync();
+  if (foreground.status !== 'granted') {
+    if (options.clearPaused) {
+      throw new Error('Izin lokasi belum diberikan.');
+    }
+    return false;
+  }
+
+  const background = await Location.getBackgroundPermissionsAsync();
+  if (background.status !== 'granted') {
+    if (options.clearPaused) {
+      throw new Error('Izin lokasi latar belakang belum diberikan.');
+    }
+    return false;
+  }
+
+  if (!options.clearPaused && (await isTrackingPaused(userId))) {
+    return false;
+  }
+
   const vehicle = await getActiveCachedVehicle(userId);
   if (!vehicle) {
-    throw new Error(
-      'Tambahkan dan aktifkan minimal satu kendaraan terlebih dahulu sebelum merekam perjalanan.',
-    );
+    if (options.clearPaused) {
+      throw new Error(
+        'Tambahkan dan aktifkan minimal satu kendaraan terlebih dahulu sebelum merekam perjalanan.',
+      );
+    }
+    return false;
   }
-  return vehicle;
+
+  if (options.clearPaused) {
+    await setTrackingPaused(userId, false);
+  }
+
+  await saveTrackingConfig({
+    userId,
+    vehicleId: vehicle.id,
+    vehicleType: vehicle.type,
+    emissionFactor: emissionFactor(vehicle),
+    optionsVersion: TRACKING_OPTIONS_VERSION,
+  });
+
+  await Location.startLocationUpdatesAsync(LOCATION_TASK_NAME, {
+    accuracy: Location.Accuracy.High,
+    distanceInterval: 20,
+    timeInterval: 10_000,
+    deferredUpdatesInterval: 0,
+    deferredUpdatesDistance: 0,
+    pausesUpdatesAutomatically: false,
+    foregroundService: {
+      notificationTitle: 'Langkah Hijau merekam perjalanan',
+      notificationBody: 'Perjalananmu dicatat di latar belakang. Ketuk untuk membuka aplikasi.',
+      notificationColor: '#266210',
+      killServiceOnDestroy: false,
+    },
+  });
+
+  return true;
 }
 
 export async function syncTrackingConfigWithActiveVehicle(
   userId: string,
   vehicle: Vehicle | null,
 ): Promise<void> {
-  const storedUser = await getStoredUser();
-  if (storedUser?.id !== userId) return;
+  await withLifecycleLock(async () => {
+    const storedUser = await getStoredUser();
+    if (storedUser?.id !== userId) return;
 
-  const [config, active] = await Promise.all([loadTrackingConfig(), isTrackingActive()]);
+    const [config, active] = await Promise.all([loadTrackingConfig(), isTrackingActive()]);
 
-  if (vehicle === null) {
-    if (config?.userId === userId || (active && !config)) {
-      await stopTracking();
-      await clearTrackingConfig();
+    if (vehicle === null) {
+      if (config?.userId === userId || (active && !config)) {
+        await stopLocationUpdatesUnlocked();
+        await clearTrackingConfig();
+      }
+      return;
     }
-    return;
-  }
 
-  if (config?.userId === userId || (active && !config)) {
-    await saveTrackingConfig({
-      userId,
-      vehicleId: vehicle.id,
-      vehicleType: vehicle.type,
-      emissionFactor: emissionFactor(vehicle),
-      optionsVersion: config?.optionsVersion ?? TRACKING_OPTIONS_VERSION,
-    });
-  }
+    if (config?.userId === userId || (active && !config)) {
+      await saveTrackingConfig({
+        userId,
+        vehicleId: vehicle.id,
+        vehicleType: vehicle.type,
+        emissionFactor: emissionFactor(vehicle),
+        optionsVersion: config?.optionsVersion ?? TRACKING_OPTIONS_VERSION,
+      });
+    }
+  });
 }
 
 function computeDiagnosticSpeedKmh(
@@ -139,8 +230,10 @@ function computeDiagnosticSpeedKmh(
 async function recordTrackingError(userId: string, err: unknown): Promise<void> {
   const message = err instanceof Error ? err.message : String(err);
   try {
-    const prev = await loadTrackingDiagnostics(userId);
-    await saveTrackingDiagnostics(userId, { ...prev, lastError: message });
+    await withSessionLock(userId, async () => {
+      const prev = await loadTrackingDiagnostics(userId);
+      await saveTrackingDiagnostics(userId, { ...prev, lastError: message });
+    });
   } catch {
     // Diagnostics write failure must never throw.
   }
@@ -269,92 +362,70 @@ export async function startTracking(userId: string): Promise<void> {
     }
   }
 
-  const vehicle = await resolveActiveVehicle(userId);
-  await setTrackingPaused(userId, false);
-  await saveTrackingConfig({
-    userId,
-    vehicleId: vehicle.id,
-    vehicleType: vehicle.type,
-    emissionFactor: emissionFactor(vehicle),
-    optionsVersion: TRACKING_OPTIONS_VERSION,
-  });
-
-  await Location.startLocationUpdatesAsync(LOCATION_TASK_NAME, {
-    accuracy: Location.Accuracy.High,
-    distanceInterval: 20,
-    timeInterval: 10_000,
-    deferredUpdatesInterval: 0,
-    deferredUpdatesDistance: 0,
-    pausesUpdatesAutomatically: false,
-    foregroundService: {
-      notificationTitle: 'Langkah Hijau merekam perjalanan',
-      notificationBody: 'Perjalananmu dicatat di latar belakang. Ketuk untuk membuka aplikasi.',
-      notificationColor: '#266210',
-      killServiceOnDestroy: false,
-    },
+  await withLifecycleLock(async () => {
+    await startTrackingUnlocked(userId, { clearPaused: true });
   });
 }
 
 export async function stopTracking(): Promise<void> {
-  try {
-    const started = await Location.hasStartedLocationUpdatesAsync(LOCATION_TASK_NAME);
-    if (started) await Location.stopLocationUpdatesAsync(LOCATION_TASK_NAME);
-  } catch {
-    // Penghentian tracking tidak boleh menggagalkan logout.
-  }
+  await withLifecycleLock(() => stopLocationUpdatesUnlocked());
 }
 
 export async function pauseTracking(userId: string): Promise<void> {
-  await setTrackingPaused(userId, true);
-  await stopTracking();
-  await clearTrackingConfig();
+  await withLifecycleLock(async () => {
+    await setTrackingPaused(userId, true);
+    await stopLocationUpdatesUnlocked();
+    await clearTrackingConfig();
+  });
 }
 
 async function runEnsureTracking(userId: string): Promise<boolean> {
   try {
     if (Platform.OS === 'web') return false;
-    if ((await getStoredUser())?.id !== userId) return false;
-    if (await isTrackingPaused(userId)) return false;
 
-    const [foreground, background] = await Promise.all([
-      Location.getForegroundPermissionsAsync(),
-      Location.getBackgroundPermissionsAsync(),
-    ]);
-    if (foreground.status !== 'granted' || background.status !== 'granted') {
-      return false;
-    }
+    return await withLifecycleLock(async () => {
+      if ((await getStoredUser())?.id !== userId) return false;
+      if (await isTrackingPaused(userId)) return false;
 
-    const vehicle = await getActiveCachedVehicle(userId);
-    if (!vehicle) return false;
+      const [foreground, background] = await Promise.all([
+        Location.getForegroundPermissionsAsync(),
+        Location.getBackgroundPermissionsAsync(),
+      ]);
+      if (foreground.status !== 'granted' || background.status !== 'granted') {
+        return false;
+      }
 
-    const [active, config] = await Promise.all([isTrackingActive(), loadTrackingConfig()]);
-    const nextFactor = emissionFactor(vehicle);
+      const vehicle = await getActiveCachedVehicle(userId);
+      if (!vehicle) return false;
 
-    if (
-      !active ||
-      !config ||
-      config.userId !== userId ||
-      config.optionsVersion !== TRACKING_OPTIONS_VERSION
-    ) {
-      await startTracking(userId);
+      const [active, config] = await Promise.all([isTrackingActive(), loadTrackingConfig()]);
+      const nextFactor = emissionFactor(vehicle);
+
+      if (
+        !active ||
+        !config ||
+        config.userId !== userId ||
+        config.optionsVersion !== TRACKING_OPTIONS_VERSION
+      ) {
+        return startTrackingUnlocked(userId, { clearPaused: false });
+      }
+
+      if (
+        config.vehicleId !== vehicle.id ||
+        config.vehicleType !== vehicle.type ||
+        config.emissionFactor !== nextFactor
+      ) {
+        await saveTrackingConfig({
+          userId,
+          vehicleId: vehicle.id,
+          vehicleType: vehicle.type,
+          emissionFactor: nextFactor,
+          optionsVersion: TRACKING_OPTIONS_VERSION,
+        });
+      }
+
       return true;
-    }
-
-    if (
-      config.vehicleId !== vehicle.id ||
-      config.vehicleType !== vehicle.type ||
-      config.emissionFactor !== nextFactor
-    ) {
-      await saveTrackingConfig({
-        userId,
-        vehicleId: vehicle.id,
-        vehicleType: vehicle.type,
-        emissionFactor: nextFactor,
-        optionsVersion: TRACKING_OPTIONS_VERSION,
-      });
-    }
-
-    return true;
+    });
   } catch (err) {
     await recordTrackingError(userId, err);
     return false;
@@ -363,13 +434,27 @@ async function runEnsureTracking(userId: string): Promise<boolean> {
 
 export function ensureTrackingRunning(userId: string): Promise<boolean> {
   const existing = ensureLocks.get(userId);
-  if (existing) return existing;
+  if (existing) {
+    ensureRerunRequested.add(userId);
+    return existing;
+  }
 
-  const promise = runEnsureTracking(userId).finally(() => {
-    if (ensureLocks.get(userId) === promise) {
-      ensureLocks.delete(userId);
+  let promise!: Promise<boolean>;
+  promise = (async () => {
+    try {
+      let result = await runEnsureTracking(userId);
+      while (ensureRerunRequested.delete(userId)) {
+        result = await runEnsureTracking(userId);
+      }
+      return result;
+    } finally {
+      ensureRerunRequested.delete(userId);
+      if (ensureLocks.get(userId) === promise) {
+        ensureLocks.delete(userId);
+      }
     }
-  });
+  })();
+
   ensureLocks.set(userId, promise);
   return promise;
 }

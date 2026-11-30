@@ -60,21 +60,6 @@ async function resolveActiveVehicle(userId: string): Promise<Vehicle> {
   return vehicle;
 }
 
-/** Snapshot yang dipakai tracker nyata maupun simulasi pengembangan. */
-export async function buildSessionConfig(userId: string): Promise<SessionConfig> {
-  const [vehicle, polygons] = await Promise.all([
-    resolveActiveVehicle(userId),
-    getActiveGeofencePolygons(),
-  ]);
-
-  return {
-    userId,
-    vehicleId: vehicle.id,
-    emissionFactor: emissionFactor(vehicle),
-    polygons,
-  };
-}
-
 export async function syncTrackingConfigWithActiveVehicle(
   userId: string,
   vehicle: Vehicle | null,

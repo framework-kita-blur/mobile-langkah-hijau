@@ -6,18 +6,14 @@ import { Alert, Linking, Platform, StyleSheet, Switch, View } from 'react-native
 
 import { AppText } from '@/components/app-text';
 import { BackHeader } from '@/components/back-header';
-import { Button } from '@/components/button';
 import { Card } from '@/components/card';
 import { brand } from '@/constants/brand';
 import {
-  buildSessionConfig,
   isTrackingActive,
   startTracking,
   stopTracking,
 } from '@/features/tracking/background-task';
 import { getActiveCachedVehicle } from '@/features/tracking/db';
-import { simulateTrip } from '@/features/tracking/dev-simulation';
-import { formatDecimal } from '@/lib/format';
 import { useAuth } from '@/providers/auth-provider';
 import { getActiveGeofenceNames } from '@/services/geofence-service';
 import type { Vehicle } from '@/types/vehicle';
@@ -191,38 +187,6 @@ export default function PermissionsScreen() {
     }
   };
 
-  const onSimulate = async () => {
-    if (busy || !user) return;
-
-    if (!activeVehicle) {
-      alertVehicleRequired();
-      return;
-    }
-
-    setBusy(true);
-    try {
-      const config = await buildSessionConfig(user.id);
-      const finished = await simulateTrip(user.id, config);
-      if (!finished) {
-        Alert.alert('Simulasi gagal', 'Tidak ada perjalanan yang memenuhi jarak minimum.');
-        return;
-      }
-
-      Alert.alert(
-        'Simulasi selesai',
-        `Satu perjalanan tersimpan: ${formatDecimal(finished.distanceKm)} km, ` +
-          `${formatDecimal(finished.emissionKg)} kg CO2, label ${finished.label}.`,
-      );
-    } catch (error) {
-      Alert.alert(
-        'Simulasi gagal',
-        error instanceof Error ? error.message : 'Terjadi kesalahan saat menyimpan perjalanan.',
-      );
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const valueFor = (key: Permission['key']) => {
     if (key === 'gps') return foregroundGranted;
     if (key === 'background') return trackingActive && backgroundGranted;
@@ -269,25 +233,6 @@ export default function PermissionsScreen() {
             Area geofence: {geofenceNames.length > 0 ? geofenceNames.join(', ') : '-'}
           </AppText>
         </Card>
-
-        {__DEV__ ? (
-          <Card style={styles.dev}>
-            <AppText weight="semibold" size={14} color={brand.primaryDark}>
-              Pengembangan
-            </AppText>
-            <AppText size={12} color={brand.gray}>
-              Simulasi memakai mesin sesi yang sama dengan pelacak asli. Data akan muncul di tab
-              Trip.
-            </AppText>
-            <Button
-              label="Simulasikan perjalanan"
-              height={40}
-              fontSize={14}
-              loading={busy}
-              onPress={onSimulate}
-            />
-          </Card>
-        ) : null}
       </View>
     </View>
   );
@@ -300,5 +245,4 @@ const styles = StyleSheet.create({
   divider: { borderTopWidth: 1, borderTopColor: brand.border },
   label: { flex: 1 },
   statusCard: { padding: 14, gap: 6 },
-  dev: { padding: 16, gap: 8 },
 });

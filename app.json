@@ -24,6 +24,16 @@
     "plugins": [
       "expo-router",
       [
+        "expo-location",
+        {
+          "locationAlwaysAndWhenInUsePermission": "Izinkan Langkah Hijau mengakses lokasi untuk mencatat perjalanan dan menghitung emisi karbon.",
+          "locationWhenInUsePermission": "Izinkan Langkah Hijau mengakses lokasi untuk mencatat perjalanan.",
+          "isAndroidBackgroundLocationEnabled": true,
+          "isAndroidForegroundServiceEnabled": true,
+          "isIosBackgroundLocationEnabled": true
+        }
+      ],
+      [
         "expo-splash-screen",
         {
           "backgroundColor": "#F9FBF3",

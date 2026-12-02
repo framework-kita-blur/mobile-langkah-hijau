@@ -3,6 +3,7 @@ import type { ConfigContext, ExpoConfig } from 'expo/config';
 // Build produksi (EAS profile "production") tidak boleh memakai HTTP polos.
 const isProduction =
   process.env.EAS_BUILD_PROFILE === 'production' || process.env.APP_ENV === 'production';
+const isDevelopment = process.env.EAS_BUILD_PROFILE === 'development';
 
 type Plugin = NonNullable<ExpoConfig['plugins']>[number];
 
@@ -22,11 +23,23 @@ export default ({ config }: ConfigContext): ExpoConfig => {
         isIosBackgroundLocationEnabled: true,
       },
     ],
+    [
+      'expo-build-properties',
+      {
+        android: {
+          usesCleartextTraffic: !isProduction,
+          enableMinifyInReleaseBuilds: true,
+          enableShrinkResourcesInReleaseBuilds: true,
+          enableBundleCompression: true,
+          useLegacyPackaging: true,
+          gifEnabled: false,
+          webpEnabled: false,
+          // Hapus ABI emulator (x86/x86_64) pada build APK/AAB rilis agar ukuran jauh lebih kecil.
+          ...(isDevelopment ? {} : { buildArchs: ['arm64-v8a', 'armeabi-v7a'] }),
+        },
+      },
+    ],
   ];
-
-  if (!isProduction) {
-    plugins.push(['expo-build-properties', { android: { usesCleartextTraffic: true } }]);
-  }
 
   return { ...config, plugins } as ExpoConfig;
 };

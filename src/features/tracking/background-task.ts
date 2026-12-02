@@ -42,7 +42,7 @@ import {
 } from './session-engine';
 
 export const LOCATION_TASK_NAME = 'langkahhijau-location-task';
-export const TRACKING_OPTIONS_VERSION = 2;
+export const TRACKING_OPTIONS_VERSION = 3;
 
 const sessionLocks = new Map<string, Promise<void>>();
 const ensureLocks = new Map<string, Promise<boolean>>();
@@ -151,7 +151,7 @@ async function startTrackingUnlocked(
 
   await Location.startLocationUpdatesAsync(LOCATION_TASK_NAME, {
     accuracy: Location.Accuracy.High,
-    distanceInterval: 20,
+    distanceInterval: 15,
     timeInterval: 10_000,
     deferredUpdatesInterval: 0,
     deferredUpdatesDistance: 0,
@@ -282,7 +282,9 @@ if (Platform.OS !== 'web') {
           let diag = await loadTrackingDiagnostics(config.userId);
           let tripSaved = false;
 
-          for (const location of data.locations) {
+          const orderedLocations = [...data.locations].sort((a, b) => a.timestamp - b.timestamp);
+
+          for (const location of orderedLocations) {
             const point: TrackPoint = {
               lat: location.coords.latitude,
               lng: location.coords.longitude,

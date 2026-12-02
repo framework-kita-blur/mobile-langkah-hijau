@@ -1,10 +1,12 @@
 import { haversineKm, pointInAnyPolygon, type GeoPoint } from './geo';
 
-/** Ambang bergerak: 20 km/jam dalam m/s. */
+/** Ambang mulai bergerak: 20 km/jam dalam m/s. */
 export const MIN_MOVING_SPEED_MPS = 20 / 3.6;
-export const MAX_ACCURACY_M = 50;
-/** Celah antar titik yang tidak dihitung sebagai jarak. */
-export const GAP_RESET_MS = 5 * 60 * 1000;
+/** Ambang lanjut bergerak saat sesi sudah aktif (macet/jalan pelan): 8 km/jam dalam m/s. */
+export const MIN_CONTINUE_SPEED_MPS = 8 / 3.6;
+export const MAX_ACCURACY_M = 80;
+/** Celah maksimum antar titik yang jaraknya masih boleh diakumulasi (30 menit). */
+export const GAP_RESET_MS = 30 * 60 * 1000;
 /** Sesi berakhir setelah 2 jam tanpa titik bergerak. */
 export const SESSION_END_MS = 2 * 60 * 60 * 1000;
 /** Perjalanan di bawah 100 meter dianggap bukan perjalanan sungguhan. */
@@ -89,14 +91,16 @@ function resolveSpeed(
     return point.speedMps;
   }
 
-  const ref = state
+  const stateRef = state
     ? {
         lat: state.lastLat,
         lng: state.lastLng,
         timestamp: state.lastMovingAt,
         accuracy: null as number | null,
       }
-    : previousPoint && isUsablePoint(previousPoint)
+    : null;
+  const prevRef =
+    previousPoint && isUsablePoint(previousPoint)
       ? {
           lat: previousPoint.lat,
           lng: previousPoint.lng,
@@ -104,6 +108,10 @@ function resolveSpeed(
           accuracy: previousPoint.accuracy,
         }
       : null;
+
+  // Selalu pakai titik referensi paling baru agar jeda berhenti atau celah > 5 menit tidak memacetkan fallback.
+  const ref =
+    prevRef && (!stateRef || prevRef.timestamp > stateRef.timestamp) ? prevRef : stateRef;
 
   if (!ref) return null;
 
@@ -165,7 +173,8 @@ function applyPoint(
   if (state && point.timestamp < state.lastMovingAt) return state;
 
   const speed = resolveSpeed(state, point, previousPoint);
-  if (speed === null || speed < MIN_MOVING_SPEED_MPS) return state;
+  const minSpeedMps = state ? MIN_CONTINUE_SPEED_MPS : MIN_MOVING_SPEED_MPS;
+  if (speed === null || speed < minSpeedMps) return state;
 
   const polygons = resolvePolygons(config);
 
@@ -225,13 +234,15 @@ function applyPoint(
   const startInside = state.startInsideCampus ?? state.insideCampus;
 
   const gap = point.timestamp - state.lastMovingAt;
-  const addedKm =
-    gap > GAP_RESET_MS
+  const rawSegKm =
+    gap <= 0 || gap > GAP_RESET_MS
       ? 0
       : haversineKm(
           { lat: state.lastLat, lng: state.lastLng },
           { lat: point.lat, lng: point.lng },
         );
+  const impliedSpeedMps = gap > 0 ? (rawSegKm * 1000) / (gap / 1000) : Number.POSITIVE_INFINITY;
+  const addedKm = impliedSpeedMps <= MAX_DERIVED_SPEED_MPS ? rawSegKm : 0;
 
   return {
     ...state,

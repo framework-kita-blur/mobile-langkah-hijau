@@ -1,6 +1,6 @@
-import { Image } from 'expo-image';
 import { type ReactNode } from 'react';
 import {
+  Image,
   KeyboardAvoidingView,
   Platform,
   ScrollView,
@@ -34,7 +34,7 @@ export function AuthScreen({ title, children, cardStyle }: Props) {
           {title}
         </AppText>
         <View style={[styles.card, cardStyle]}>
-          <Image source={images.logo} contentFit="contain" style={styles.logo} />
+          <Image source={images.logo} resizeMode="contain" style={styles.logo} />
           {children}
         </View>
       </ScrollView>

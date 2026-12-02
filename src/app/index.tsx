@@ -1,8 +1,8 @@
 import { useRouter } from 'expo-router';
-import { Image } from 'expo-image';
 import { useRef, useState } from 'react';
 import {
   FlatList,
+  Image,
   Pressable,
   StyleSheet,
   View,
@@ -67,7 +67,7 @@ export default function OnboardingScreen() {
         renderItem={({ item }) => (
           <View style={{ width }}>
             <View style={styles.illustration}>
-              <Image source={item.image} contentFit="contain" style={{ width, aspectRatio: 402 / 440 }} />
+              <Image source={item.image} resizeMode="contain" style={{ width, aspectRatio: 402 / 440 }} />
             </View>
             <View style={styles.texts}>
               <AppText weight="semibold" size={22} color={brand.primary} style={styles.center}>

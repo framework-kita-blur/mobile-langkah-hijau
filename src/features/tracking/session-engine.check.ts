@@ -72,10 +72,14 @@ check('titik bergerak memulai sesi dan menambah jarak', () => {
   assert(step2.state.distanceKm > 0.2, 'jarak seharusnya sekitar 0,22 km');
 });
 
-check('akurasi di atas 50 m diabaikan', () => {
+check('akurasi di atas 80 m diabaikan, akurasi 65 m diterima', () => {
   const bad = { ...point(0.002, 21_000), accuracy: 100 };
   const result = processPoint(null, bad, bad.timestamp, baseConfig);
-  assert(result.state === null, 'titik tidak akurat harus diabaikan');
+  assert(result.state === null, 'titik tidak akurat (100 m) harus diabaikan');
+
+  const pocket = { ...point(0.002, 21_000), accuracy: 65 };
+  const pocketRes = processPoint(null, pocket, pocket.timestamp, baseConfig);
+  assert(pocketRes.state !== null, 'titik GPS saku (65 m) harus diterima');
 });
 
 check('timestamp mundur diabaikan', () => {
@@ -87,7 +91,7 @@ check('timestamp mundur diabaikan', () => {
   assert(result.state === started, 'state tidak boleh berubah');
 });
 
-check('celah lebih dari 5 menit tidak menambah jarak', () => {
+check('celah lebih dari 30 menit tidak menambah jarak', () => {
   const first = point(0, 1_000);
   const second = point(0.002, 1_000 + GAP_RESET_MS + 1);
   const third = point(0.004, 1_000 + GAP_RESET_MS + 21_000);
@@ -417,6 +421,83 @@ check('finalizeSessionNow mengembalikan trip jika >= 0,1 km dan undefined jika <
   const doneShort = finalizeSessionNow(s2Short.state);
   assert(doneShort.state === null, 'state harus null setelah finalizeSessionNow');
   assert(doneShort.finished === undefined, 'trip < 0,1 km harus dibuang');
+});
+
+check('jeda berhenti > 5 menit lalu jalan lagi dengan speedMps=0 tidak deadlock (pakai previousPoint)', () => {
+  const p0 = point(0, 1_000, 40 / 3.6);
+  const p1 = point(0.01, 101_000, 40 / 3.6); // ~1.11 km
+  let state = processPoint(null, p0, p0.timestamp, baseConfig).state;
+  state = processPoint(state, p1, p1.timestamp, baseConfig, p0).state;
+
+  // Berhenti 6 menit di lampu merah/parkir singkat, titik terakhir sebelum jalan lagi
+  const stoppedAnchor = point(0.01, 461_000, 0);
+  // 10 detik kemudian sudah bergerak ~111 m (40 km/jam) namun Android mengirim speedMps=0
+  const resumed = point(0.011, 471_000, 0);
+
+  const afterStop = processPoint(state, stoppedAnchor, stoppedAnchor.timestamp, baseConfig, p1);
+  assert(afterStop.state?.lastMovingAt === p1.timestamp, 'titik diam tidak mengubah lastMovingAt');
+
+  const afterResume = processPoint(
+    afterStop.state,
+    resumed,
+    resumed.timestamp,
+    baseConfig,
+    stoppedAnchor,
+  );
+  assert(
+    afterResume.state?.lastMovingAt === resumed.timestamp,
+    'harus kembali mencatat setelah berhenti > 5 menit',
+  );
+  assert(
+    (afterResume.state?.distanceKm ?? 0) > (state?.distanceKm ?? 0) + 0.1,
+    'jarak setelah jalan lagi harus bertambah',
+  );
+});
+
+check('sesi aktif tetap mencatat jarak saat macet (12 km/jam) namun tidak saat jalan kaki', () => {
+  const p0 = point(0, 1_000, 35 / 3.6);
+  const p1 = point(0.002, 21_000, 35 / 3.6);
+  let state = processPoint(null, p0, p0.timestamp, baseConfig).state;
+  state = processPoint(state, p1, p1.timestamp, baseConfig, p0).state;
+  const distBefore = state?.distanceKm ?? 0;
+
+  // Jalan pelan macet 12 km/jam (3.33 m/s) selama 30 detik (~100 m)
+  const slowTraffic = point(0.003, 51_000, 12 / 3.6);
+  const resTraffic = processPoint(state, slowTraffic, slowTraffic.timestamp, baseConfig, p1);
+  assert(
+    resTraffic.state?.lastMovingAt === slowTraffic.timestamp &&
+      (resTraffic.state?.distanceKm ?? 0) > distBefore + 0.08,
+    'macet 12 km/jam pada sesi aktif harus menambah jarak',
+  );
+
+  // Jalan kaki 3.6 km/jam (1 m/s) tidak menambah jarak atau memperpanjang sesi
+  const walking = point(0.0035, 101_000, 1);
+  const resWalk = processPoint(resTraffic.state, walking, walking.timestamp, baseConfig, slowTraffic);
+  assert(
+    resWalk.state?.lastMovingAt === slowTraffic.timestamp,
+    'jalan kaki tidak boleh memperpanjang sesi aktif',
+  );
+});
+
+check('celah Doze 10 menit sejauh 5 km (~30 km/jam) tetap dihitung, teleport > 60 m/s ditolak', () => {
+  const p0 = point(0, 1_000, 40 / 3.6);
+  const state0 = processPoint(null, p0, p0.timestamp, baseConfig).state;
+
+  // 10 menit (600 dtk) kemudian sudah 0.045 deg (~5.0 km) => ~30 km/jam
+  const afterDoze = point(0.045, 601_000, 0);
+  const resDoze = processPoint(state0, afterDoze, afterDoze.timestamp, baseConfig, p0);
+  assert(
+    (resDoze.state?.distanceKm ?? 0) > 4.5 && (resDoze.state?.distanceKm ?? 0) < 5.5,
+    'jarak 5 km selama celah 10 menit harus dihitung',
+  );
+
+  // Lonjakan teleport 50 km dalam 10 detik (> 60 m/s) walau reported speed valid
+  const teleport = point(0.5, 611_000, 40 / 3.6);
+  const resTeleport = processPoint(resDoze.state, teleport, teleport.timestamp, baseConfig, afterDoze);
+  assert(
+    Math.abs((resTeleport.state?.distanceKm ?? 0) - (resDoze.state?.distanceKm ?? 0)) < 1e-9,
+    'jarak teleportasi > 60 m/s tidak boleh ditambahkan',
+  );
 });
 
 console.log(`\n${passed} pemeriksaan lulus.`);

@@ -11,7 +11,7 @@ import { finalizeActiveSessionNow } from '@/features/tracking/background-task';
 import { getTrips as getLocalTrips, loadSession, type StoredTrip } from '@/features/tracking/db';
 import type { SessionState } from '@/features/tracking/session-engine';
 import { ApiError } from '@/lib/api';
-import { formatDateLabel, formatDecimal, localDateKey } from '@/lib/format';
+import { formatDateLabel, formatDecimal, formatEmissionCategory, localDateKey } from '@/lib/format';
 import { useAuth } from '@/providers/auth-provider';
 import { fromStoredTrip, getTrips, mergeTrips } from '@/services/data-service';
 import { syncPendingTrips } from '@/services/sync-service';
@@ -177,7 +177,7 @@ export default function TripScreen() {
           'Perjalanan tersimpan',
           `Jarak ${formatDecimal(finished.distanceKm)} km • Emisi ${formatDecimal(
             finished.emissionKg,
-          )} kg CO2 • Label ${finished.label}`,
+          )} kg CO2e • Kategori ${formatEmissionCategory(finished.emissionCategory)} • Label ${finished.label}`,
         );
       } else if (discardedShort) {
         Alert.alert(
@@ -233,7 +233,10 @@ export default function TripScreen() {
             </AppText>
             <AppText size={13} color={brand.text}>
               Estimasi emisi:{' '}
-              {formatDecimal(activeSession.distanceKm * activeSession.emissionFactor)} kg CO2
+              {formatDecimal(activeSession.distanceKm * activeSession.emissionFactor)} kg CO2e
+            </AppText>
+            <AppText size={13} color={brand.text}>
+              Kategori emisi: Scope 3
             </AppText>
             <AppText size={13} color={brand.text}>
               Label sementara: {activeSession.insideCampus ? 'Unpad' : 'Pribadi'}
@@ -288,7 +291,10 @@ export default function TripScreen() {
                     <AppText size={13}>Jarak Tempuh: {formatDecimal(trip.distanceKm)} KM</AppText>
                     <AppText size={13}>Lama Perjalanan: {trip.durationMin} Menit</AppText>
                     <AppText size={13}>
-                      Emisi Karbon: {formatDecimal(trip.emissionKg)} Kg CO2
+                      Emisi Karbon: {formatDecimal(trip.emissionKg)} kg CO2e
+                    </AppText>
+                    <AppText size={12} color={brand.grayDark}>
+                      Kategori: {formatEmissionCategory(trip.emissionCategory)}
                     </AppText>
                   </View>
                   <View style={styles.rightCol}>

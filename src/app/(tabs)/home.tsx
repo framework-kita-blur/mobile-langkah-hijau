@@ -28,7 +28,7 @@ import {
   type StoredTrip,
 } from '@/features/tracking/db';
 import type { SessionState } from '@/features/tracking/session-engine';
-import { formatDateLabel, formatDecimal } from '@/lib/format';
+import { formatDateLabel, formatDecimal, formatEmissionCategory } from '@/lib/format';
 import { useAuth } from '@/providers/auth-provider';
 import {
   computeOfflineMonthlySummary,
@@ -196,7 +196,7 @@ export default function HomeScreen() {
           'Perjalanan tersimpan',
           `Jarak ${formatDecimal(finished.distanceKm)} km • Emisi ${formatDecimal(
             finished.emissionKg,
-          )} kg CO2 • Label ${finished.label}`,
+          )} kg CO2e • Kategori ${formatEmissionCategory(finished.emissionCategory)} • Label ${finished.label}`,
         );
       } else if (discardedShort) {
         Alert.alert(
@@ -319,7 +319,10 @@ export default function HomeScreen() {
                 </AppText>
                 <AppText size={13} color={brand.text}>
                   Estimasi emisi:{' '}
-                  {formatDecimal(activeSession.distanceKm * activeSession.emissionFactor)} kg CO2
+                  {formatDecimal(activeSession.distanceKm * activeSession.emissionFactor)} kg CO2e
+                </AppText>
+                <AppText size={13} color={brand.text}>
+                  Kategori emisi: Scope 3
                 </AppText>
                 <AppText size={13} color={brand.text}>
                   Label sementara: {activeSession.insideCampus ? 'Unpad' : 'Pribadi'}
@@ -360,7 +363,7 @@ export default function HomeScreen() {
               {formatDecimal(summary.emissionKg)}
               <AppText weight="semibold" size={18} color={brand.primary}>
                 {' '}
-                kg CO2
+                kg CO2e
               </AppText>
             </AppText>
             <AppText weight="medium" size={12} color={changeText.color}>
@@ -369,8 +372,8 @@ export default function HomeScreen() {
           </Card>
 
           <View style={styles.row}>
-            <StatCard label="Commuting" value={summary.commutingKg} unit="kg CO2" />
-            <StatCard label="Pribadi" value={summary.personalKg} unit="kg CO2" />
+            <StatCard label="Commuting" value={summary.commutingKg} unit="kg CO2e" />
+            <StatCard label="Pribadi" value={summary.personalKg} unit="kg CO2e" />
           </View>
           <View style={styles.row}>
             <StatCard label="Total Jarak Tempuh" value={summary.totalDistanceKm} unit="km" />
@@ -417,7 +420,7 @@ export default function HomeScreen() {
                       {formatDateLabel(trip.startTime)}
                     </AppText>
                     <AppText weight="bold" size={13} color={brand.primary}>
-                      {formatDecimal(trip.emissionKg)} kg CO2
+                      {formatDecimal(trip.emissionKg)} kg CO2e
                     </AppText>
                   </View>
                 ))}

@@ -5,6 +5,7 @@ export type Trip = {
   distanceKm: number;
   durationMin: number;
   emissionKg: number;
+  emissionCategory: string;
   label: 'Unpad' | 'Pribadi';
 };
 

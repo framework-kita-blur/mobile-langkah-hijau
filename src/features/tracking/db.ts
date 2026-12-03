@@ -9,7 +9,7 @@ import type { GeoPoint } from './geo';
 import type { FinishedTrip, SessionState, TrackPoint } from './session-engine';
 
 const DB_NAME = 'langkahhijau.db';
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 
 export type StoredTrip = {
   activityId: string;
@@ -26,6 +26,18 @@ export type StoredTrip = {
   emissionCategory: string;
   geofenceLabel: 'Unpad' | 'Pribadi';
   syncStatus: 'pending' | 'synced';
+};
+
+export type StoredRoutePoint = {
+  id: number;
+  userId: string;
+  sessionStartedAt: number;
+  activityId: string | null;
+  lat: number;
+  lng: number;
+  speedMps: number | null;
+  accuracy: number | null;
+  timestamp: number;
 };
 
 export type TrackingConfig = {
@@ -86,6 +98,18 @@ type TripRow = {
   emission_category: string;
   geofence_label: 'Unpad' | 'Pribadi';
   sync_status: 'pending' | 'synced';
+};
+
+type RoutePointRow = {
+  id: number;
+  user_id: string;
+  session_started_at: number;
+  activity_id: string | null;
+  lat: number;
+  lng: number;
+  speed_mps: number | null;
+  accuracy: number | null;
+  timestamp: number;
 };
 
 let databasePromise: Promise<SQLite.SQLiteDatabase> | null = null;
@@ -169,6 +193,27 @@ CREATE TABLE IF NOT EXISTS geofences (
   updated_at TEXT NOT NULL
 );
 PRAGMA user_version = 2;
+`);
+    });
+  }
+
+  if (currentVersion < 3) {
+    await withTx(db, async (tx) => {
+      await tx.execAsync(`
+CREATE TABLE IF NOT EXISTS route_points (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL,
+  session_started_at INTEGER NOT NULL,
+  activity_id TEXT,
+  lat REAL NOT NULL,
+  lng REAL NOT NULL,
+  speed_mps REAL,
+  accuracy REAL,
+  timestamp INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_route_points_unique ON route_points (user_id, session_started_at, timestamp);
+CREATE INDEX IF NOT EXISTS idx_route_points_activity ON route_points (activity_id);
+PRAGMA user_version = 3;
 `);
     });
   }
@@ -260,15 +305,128 @@ export async function getPendingTrips(userId: string): Promise<StoredTrip[]> {
   return rows.map(mapTrip);
 }
 
-/** Hanya mengubah status; pengiriman ke server belum dikerjakan. */
+/** Menandai perjalanan tersinkron dan membersihkan titik rute mentah yang sudah tidak dibutuhkan. */
 export async function markSynced(activityIds: string[]): Promise<void> {
   if (activityIds.length === 0) return;
   const db = await getDb();
   const placeholders = activityIds.map(() => '?').join(', ');
+  await withTx(db, async (tx) => {
+    await tx.runAsync(
+      `UPDATE trips SET sync_status = 'synced' WHERE activity_id IN (${placeholders})`,
+      activityIds,
+    );
+    await tx.runAsync(
+      `DELETE FROM route_points WHERE activity_id IN (${placeholders})`,
+      activityIds,
+    );
+  });
+}
+
+function mapRoutePoint(row: RoutePointRow): StoredRoutePoint {
+  return {
+    id: row.id,
+    userId: row.user_id,
+    sessionStartedAt: row.session_started_at,
+    activityId: row.activity_id,
+    lat: row.lat,
+    lng: row.lng,
+    speedMps: row.speed_mps,
+    accuracy: row.accuracy,
+    timestamp: row.timestamp,
+  };
+}
+
+/** Menyimpan rangkaian titik rute yang diterima secara berurutan ke SQLite. */
+export async function saveRoutePoints(
+  userId: string,
+  sessionStartedAt: number,
+  points: TrackPoint[],
+): Promise<void> {
+  if (points.length === 0) return;
+  const db = await getDb();
+  await withTx(db, async (tx) => {
+    for (const point of points) {
+      await tx.runAsync(
+        `INSERT OR IGNORE INTO route_points (
+          user_id, session_started_at, activity_id, lat, lng, speed_mps, accuracy, timestamp
+        ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?)`,
+        [
+          userId,
+          sessionStartedAt,
+          point.lat,
+          point.lng,
+          point.speedMps,
+          point.accuracy,
+          point.timestamp,
+        ],
+      );
+    }
+  });
+}
+
+export async function attachRoutePointsToTrip(
+  userId: string,
+  sessionStartedAt: number,
+  activityId: string,
+): Promise<void> {
+  const db = await getDb();
   await db.runAsync(
-    `UPDATE trips SET sync_status = 'synced' WHERE activity_id IN (${placeholders})`,
-    activityIds,
+    `UPDATE route_points
+     SET activity_id = ?
+     WHERE user_id = ? AND session_started_at = ? AND activity_id IS NULL`,
+    [activityId, userId, sessionStartedAt],
   );
+}
+
+export async function deleteUnattachedRoutePoints(
+  userId: string,
+  sessionStartedAt?: number,
+): Promise<void> {
+  const db = await getDb();
+  if (sessionStartedAt !== undefined) {
+    await db.runAsync(
+      'DELETE FROM route_points WHERE user_id = ? AND session_started_at = ? AND activity_id IS NULL',
+      [userId, sessionStartedAt],
+    );
+    return;
+  }
+  await db.runAsync('DELETE FROM route_points WHERE user_id = ? AND activity_id IS NULL', userId);
+}
+
+export async function getRoutePointsForSession(
+  userId: string,
+  sessionStartedAt: number,
+): Promise<StoredRoutePoint[]> {
+  const db = await getDb();
+  const rows = await db.getAllAsync<RoutePointRow>(
+    `SELECT * FROM route_points
+     WHERE user_id = ? AND session_started_at = ? AND activity_id IS NULL
+     ORDER BY timestamp ASC`,
+    [userId, sessionStartedAt],
+  );
+  return rows.map(mapRoutePoint);
+}
+
+export async function getRoutePointsForTrip(activityId: string): Promise<StoredRoutePoint[]> {
+  const db = await getDb();
+  const rows = await db.getAllAsync<RoutePointRow>(
+    'SELECT * FROM route_points WHERE activity_id = ? ORDER BY timestamp ASC',
+    activityId,
+  );
+  return rows.map(mapRoutePoint);
+}
+
+export async function getSessionRoutePointCount(
+  userId: string,
+  sessionStartedAt: number,
+): Promise<number> {
+  const db = await getDb();
+  const row = await db.getFirstAsync<{ count: number }>(
+    `SELECT COUNT(*) AS count FROM route_points
+     WHERE user_id = ? AND session_started_at = ? AND activity_id IS NULL`,
+    [userId, sessionStartedAt],
+  );
+  return row?.count ?? 0;
 }
 
 export async function loadSession(userId: string): Promise<SessionState | null> {

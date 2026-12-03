@@ -11,6 +11,7 @@ type Activity = {
   end_time: string;
   mileage: string | number;
   produced_emission: string | number;
+  emission_category?: string;
   geofence_label: 'Unpad' | 'Pribadi';
 };
 
@@ -44,6 +45,7 @@ export function fromStoredTrip(stored: StoredTrip): Trip {
     distanceKm: stored.mileageKm,
     durationMin: durationMinutes(stored.startTime, stored.endTime),
     emissionKg: stored.producedEmissionKg,
+    emissionCategory: stored.emissionCategory || 'Scope_3',
     label: stored.geofenceLabel,
   };
 }
@@ -162,6 +164,7 @@ export async function getTrips(): Promise<Trip[]> {
       distanceKm: asNumber(activity.mileage),
       durationMin: durationMinutes(activity.start_time, activity.end_time),
       emissionKg: asNumber(activity.produced_emission),
+      emissionCategory: activity.emission_category || 'Scope_3',
       label: activity.geofence_label,
     }))
     .sort((a, b) => Date.parse(b.startTime) - Date.parse(a.startTime));

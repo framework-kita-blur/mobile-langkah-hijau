@@ -8,9 +8,11 @@ import { autoSyncPendingTrips } from '@/services/sync-service';
 import type { Vehicle } from '@/types/vehicle';
 
 import {
+  attachRoutePointsToTrip,
   clearLastTrackPoint,
   clearSession,
   clearTrackingConfig,
+  deleteUnattachedRoutePoints,
   getActiveCachedVehicle,
   isTrackingPaused,
   loadLastTrackPoint,
@@ -18,6 +20,7 @@ import {
   loadTrackingConfig,
   loadTrackingDiagnostics,
   saveLastTrackPoint,
+  saveRoutePoints,
   saveSession,
   saveTrackingConfig,
   saveTrackingDiagnostics,
@@ -281,6 +284,24 @@ if (Platform.OS !== 'web') {
           let lastPoint = await loadLastTrackPoint(config.userId);
           let diag = await loadTrackingDiagnostics(config.userId);
           let tripSaved = false;
+          const pendingRoutePoints = new Map<number, TrackPoint[]>();
+
+          const flushPendingRoutePoints = async (sessionStartedAt?: number) => {
+            if (sessionStartedAt !== undefined) {
+              const queued = pendingRoutePoints.get(sessionStartedAt);
+              if (queued && queued.length > 0) {
+                await saveRoutePoints(config.userId, sessionStartedAt, queued);
+                pendingRoutePoints.delete(sessionStartedAt);
+              }
+              return;
+            }
+            for (const [startedAt, queued] of pendingRoutePoints.entries()) {
+              if (queued.length > 0) {
+                await saveRoutePoints(config.userId, startedAt, queued);
+              }
+            }
+            pendingRoutePoints.clear();
+          };
 
           const orderedLocations = [...data.locations].sort((a, b) => a.timestamp - b.timestamp);
 
@@ -292,6 +313,8 @@ if (Platform.OS !== 'web') {
               accuracy: location.coords.accuracy,
               timestamp: location.timestamp,
             };
+
+            const prevStartedAt = state?.startedAt ?? null;
 
             // Pakai waktu titik agar batch tertunda tidak langsung kedaluwarsa.
             const result = processPoint(state, point, point.timestamp, sessionConfig, lastPoint);
@@ -309,12 +332,29 @@ if (Platform.OS !== 'web') {
               lastPoint = point;
             }
 
-            state = result.state;
             if (result.finished) {
-              await saveTrip(result.finished);
+              await flushPendingRoutePoints(result.finished.startedAt);
+              const activityId = await saveTrip(result.finished);
+              await attachRoutePointsToTrip(config.userId, result.finished.startedAt, activityId);
               tripSaved = true;
+            } else if (
+              prevStartedAt !== null &&
+              (!result.state || result.state.startedAt !== prevStartedAt)
+            ) {
+              pendingRoutePoints.delete(prevStartedAt);
+              await deleteUnattachedRoutePoints(config.userId, prevStartedAt);
             }
+
+            if (result.state && result.acceptedPoints && result.acceptedPoints.length > 0) {
+              const list = pendingRoutePoints.get(result.state.startedAt) ?? [];
+              list.push(...result.acceptedPoints);
+              pendingRoutePoints.set(result.state.startedAt, list);
+            }
+
+            state = result.state;
           }
+
+          await flushPendingRoutePoints();
 
           if (state) {
             await saveSession(state);
@@ -485,7 +525,12 @@ export async function expireStaleSession(now = Date.now()) {
     const result = checkExpiry(state, now);
     if (result.state) return null;
 
-    if (result.finished) await saveTrip(result.finished);
+    if (result.finished) {
+      const activityId = await saveTrip(result.finished);
+      await attachRoutePointsToTrip(config.userId, state.startedAt, activityId);
+    } else {
+      await deleteUnattachedRoutePoints(config.userId, state.startedAt);
+    }
     await clearSession(config.userId);
     await clearLastTrackPoint(config.userId);
     return result.finished ?? null;
@@ -506,7 +551,10 @@ export async function finalizeActiveSessionNow(
 
     const result = finalizeSessionNow(state);
     if (result.finished) {
-      await saveTrip(result.finished);
+      const activityId = await saveTrip(result.finished);
+      await attachRoutePointsToTrip(userId, state.startedAt, activityId);
+    } else {
+      await deleteUnattachedRoutePoints(userId, state.startedAt);
     }
     await clearSession(userId);
     await clearLastTrackPoint(userId);

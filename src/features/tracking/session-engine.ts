@@ -70,6 +70,7 @@ export type FinishedTrip = {
 export type ProcessResult = {
   state: SessionState | null;
   finished?: FinishedTrip;
+  acceptedPoints?: TrackPoint[];
 };
 
 export function isUsablePoint(point: TrackPoint): boolean {
@@ -163,18 +164,23 @@ function resolvePolygons(config: SessionConfig): GeoPoint[][] {
   return config.polygons ?? (config.polygon ? [config.polygon] : []);
 }
 
+type ApplyResult = {
+  state: SessionState | null;
+  acceptedPoints: TrackPoint[];
+};
+
 function applyPoint(
   state: SessionState | null,
   point: TrackPoint,
   config: SessionConfig,
   previousPoint?: TrackPoint | null,
-): SessionState | null {
-  if (!isUsablePoint(point)) return state;
-  if (state && point.timestamp < state.lastMovingAt) return state;
+): ApplyResult {
+  if (!isUsablePoint(point)) return { state, acceptedPoints: [] };
+  if (state && point.timestamp < state.lastMovingAt) return { state, acceptedPoints: [] };
 
   const speed = resolveSpeed(state, point, previousPoint);
   const minSpeedMps = state ? MIN_CONTINUE_SPEED_MPS : MIN_MOVING_SPEED_MPS;
-  if (speed === null || speed < minSpeedMps) return state;
+  if (speed === null || speed < minSpeedMps) return { state, acceptedPoints: [] };
 
   const polygons = resolvePolygons(config);
 
@@ -193,40 +199,46 @@ function applyPoint(
       );
       const lastInsideCampus = pointInAnyPolygon({ lat: point.lat, lng: point.lng }, polygons);
       return {
-        userId: config.userId,
-        vehicleId: config.vehicleId,
-        emissionFactor: config.emissionFactor,
-        startedAt: previousPoint.timestamp,
-        startLat: previousPoint.lat,
-        startLng: previousPoint.lng,
-        lastMovingAt: point.timestamp,
-        lastLat: point.lat,
-        lastLng: point.lng,
-        distanceKm: haversineKm(
-          { lat: previousPoint.lat, lng: previousPoint.lng },
-          { lat: point.lat, lng: point.lng },
-        ),
-        startInsideCampus,
-        lastInsideCampus,
-        insideCampus: startInsideCampus || lastInsideCampus,
+        state: {
+          userId: config.userId,
+          vehicleId: config.vehicleId,
+          emissionFactor: config.emissionFactor,
+          startedAt: previousPoint.timestamp,
+          startLat: previousPoint.lat,
+          startLng: previousPoint.lng,
+          lastMovingAt: point.timestamp,
+          lastLat: point.lat,
+          lastLng: point.lng,
+          distanceKm: haversineKm(
+            { lat: previousPoint.lat, lng: previousPoint.lng },
+            { lat: point.lat, lng: point.lng },
+          ),
+          startInsideCampus,
+          lastInsideCampus,
+          insideCampus: startInsideCampus || lastInsideCampus,
+        },
+        acceptedPoints: [previousPoint, point],
       };
     }
 
     const startInside = pointInAnyPolygon({ lat: point.lat, lng: point.lng }, polygons);
     return {
-      userId: config.userId,
-      vehicleId: config.vehicleId,
-      emissionFactor: config.emissionFactor,
-      startedAt: point.timestamp,
-      startLat: point.lat,
-      startLng: point.lng,
-      lastMovingAt: point.timestamp,
-      lastLat: point.lat,
-      lastLng: point.lng,
-      distanceKm: 0,
-      startInsideCampus: startInside,
-      lastInsideCampus: startInside,
-      insideCampus: startInside,
+      state: {
+        userId: config.userId,
+        vehicleId: config.vehicleId,
+        emissionFactor: config.emissionFactor,
+        startedAt: point.timestamp,
+        startLat: point.lat,
+        startLng: point.lng,
+        lastMovingAt: point.timestamp,
+        lastLat: point.lat,
+        lastLng: point.lng,
+        distanceKm: 0,
+        startInsideCampus: startInside,
+        lastInsideCampus: startInside,
+        insideCampus: startInside,
+      },
+      acceptedPoints: [point],
     };
   }
 
@@ -245,14 +257,17 @@ function applyPoint(
   const addedKm = impliedSpeedMps <= MAX_DERIVED_SPEED_MPS ? rawSegKm : 0;
 
   return {
-    ...state,
-    lastMovingAt: point.timestamp,
-    lastLat: point.lat,
-    lastLng: point.lng,
-    distanceKm: state.distanceKm + addedKm,
-    startInsideCampus: startInside,
-    lastInsideCampus: endInside,
-    insideCampus: startInside || endInside,
+    state: {
+      ...state,
+      lastMovingAt: point.timestamp,
+      lastLat: point.lat,
+      lastLng: point.lng,
+      distanceKm: state.distanceKm + addedKm,
+      startInsideCampus: startInside,
+      lastInsideCampus: endInside,
+      insideCampus: startInside || endInside,
+    },
+    acceptedPoints: [point],
   };
 }
 
@@ -273,11 +288,12 @@ export function processPoint(
   previousPoint?: TrackPoint | null,
 ): ProcessResult {
   const expired = closeIfExpired(state, now);
-  const nextState = applyPoint(expired.state, point, config, previousPoint);
+  const applied = applyPoint(expired.state, point, config, previousPoint);
 
   return {
-    state: nextState,
+    state: applied.state,
     finished: expired.finished,
+    acceptedPoints: applied.acceptedPoints,
   };
 }
 

@@ -24,3 +24,10 @@ export function formatDecimal(value: number, maxDecimals = 2): string {
   if (!Number.isFinite(value)) return '0';
   return value.toFixed(maxDecimals).replace(/\.?0+$/, '');
 }
+
+/** Format kategori emisi untuk UI, mis. "Scope_3" -> "Scope 3". */
+export function formatEmissionCategory(category: string | null | undefined): string {
+  const trimmed = category?.trim();
+  if (!trimmed) return 'Scope 3';
+  return trimmed.replace(/_/g, ' ');
+}

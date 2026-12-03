@@ -25,7 +25,7 @@ import {
   type TrackingDiagnostics,
 } from '@/features/tracking/db';
 import type { SessionState } from '@/features/tracking/session-engine';
-import { formatDecimal } from '@/lib/format';
+import { formatDecimal, formatEmissionCategory } from '@/lib/format';
 import { useAuth } from '@/providers/auth-provider';
 import { getActiveGeofenceNames } from '@/services/geofence-service';
 import type { Vehicle } from '@/types/vehicle';
@@ -261,7 +261,7 @@ export default function PermissionsScreen() {
           'Perjalanan tersimpan',
           `Jarak ${formatDecimal(finished.distanceKm)} km • Emisi ${formatDecimal(
             finished.emissionKg,
-          )} kg CO2 • Label ${finished.label}`,
+          )} kg CO2e • Kategori ${formatEmissionCategory(finished.emissionCategory)} • Label ${finished.label}`,
         );
       } else if (discardedShort) {
         Alert.alert(
@@ -359,7 +359,10 @@ export default function PermissionsScreen() {
             </AppText>
             <AppText size={13} color={brand.text}>
               Estimasi emisi:{' '}
-              {formatDecimal(activeSession.distanceKm * activeSession.emissionFactor)} kg CO2
+              {formatDecimal(activeSession.distanceKm * activeSession.emissionFactor)} kg CO2e
+            </AppText>
+            <AppText size={13} color={brand.text}>
+              Kategori emisi: Scope 3
             </AppText>
             <AppText size={13} color={brand.text}>
               Label sementara: {activeSession.insideCampus ? 'Unpad' : 'Pribadi'}

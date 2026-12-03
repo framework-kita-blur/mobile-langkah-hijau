@@ -500,4 +500,27 @@ check('celah Doze 10 menit sejauh 5 km (~30 km/jam) tetap dihitung, teleport > 6
   );
 });
 
+check('acceptedPoints hanya mencatat titik valid dan mencakup previousPoint pada fallback speedMps=0', () => {
+  const slow = point(0.001, 1_000, 10 / 3.6);
+  const slowRes = processPoint(null, slow, slow.timestamp, baseConfig);
+  assert((slowRes.acceptedPoints?.length ?? 0) === 0, 'titik lambat tidak boleh masuk acceptedPoints');
+
+  const prev = point(0, 1_000, 0);
+  const curr = point(0.02, 201_000, 0);
+  const fallbackRes = processPoint(null, curr, curr.timestamp, baseConfig, prev);
+  assert(
+    fallbackRes.acceptedPoints?.length === 2 &&
+      fallbackRes.acceptedPoints[0].timestamp === prev.timestamp &&
+      fallbackRes.acceptedPoints[1].timestamp === curr.timestamp,
+    'fallback speedMps=0 harus mengembalikan [previousPoint, curr]',
+  );
+
+  const next = point(0.022, 221_000, 30 / 3.6);
+  const contRes = processPoint(fallbackRes.state, next, next.timestamp, baseConfig, curr);
+  assert(
+    contRes.acceptedPoints?.length === 1 && contRes.acceptedPoints[0].timestamp === next.timestamp,
+    'titik lanjutan valid harus mengembalikan 1 acceptedPoint',
+  );
+});
+
 console.log(`\n${passed} pemeriksaan lulus.`);

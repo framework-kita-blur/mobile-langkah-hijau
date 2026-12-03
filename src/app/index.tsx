@@ -57,6 +57,7 @@ export default function OnboardingScreen() {
     <View style={styles.container}>
       <FlatList
         ref={listRef}
+        style={styles.list}
         data={slides}
         keyExtractor={(item) => item.title}
         horizontal
@@ -65,9 +66,9 @@ export default function OnboardingScreen() {
         onMomentumScrollEnd={onScrollEnd}
         getItemLayout={(_, i) => ({ length: width, offset: width * i, index: i })}
         renderItem={({ item }) => (
-          <View style={{ width }}>
+          <View style={[styles.slide, { width }]}>
             <View style={styles.illustration}>
-              <Image source={item.image} resizeMode="contain" style={{ width, aspectRatio: 402 / 440 }} />
+              <Image source={item.image} resizeMode="contain" style={styles.illustrationImage} />
             </View>
             <View style={styles.texts}>
               <AppText weight="semibold" size={22} color={brand.primary} style={styles.center}>
@@ -120,7 +121,17 @@ export default function OnboardingScreen() {
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: brand.white },
-  illustration: { flex: 1, backgroundColor: brand.cream, alignItems: 'center', justifyContent: 'center' },
+  list: { flex: 1 },
+  slide: { flex: 1, overflow: 'hidden' },
+  illustration: {
+    flex: 1,
+    width: '100%',
+    backgroundColor: brand.cream,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+  },
+  illustrationImage: { width: '100%', height: '100%' },
   texts: { backgroundColor: brand.white, paddingTop: 24, paddingHorizontal: 24, minHeight: 130 },
   center: { textAlign: 'center' },
   description: { marginTop: 10, lineHeight: 24 },
